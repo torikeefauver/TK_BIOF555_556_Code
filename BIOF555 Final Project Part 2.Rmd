@@ -1,0 +1,1678 @@
+---
+title: "BIOF555 Final Project Part 2"
+author: "Tori Keefauver"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+Pre-workflow; Load and update all necessary packages
+
+
+```{r}
+### Pre-workflow; Load and update all necessary packages
+suppressPackageStartupMessages({library(Seurat)
+library(tidyverse)
+library(scRNAseq)
+library(ggplot2)
+library(fs)
+library(stringr)  
+library(SoupX)
+library(Matrix)
+library(dplyr)
+library(DropletUtils)
+library(openxlsx)
+library(data.table)
+library(scDblFinder)
+library(scuttle)
+library(BiocParallel)
+  })
+```
+
+
+Workflow step 1
+IMPORT DATA
+
+This block of code will import the sligned data from the sequencing core. This
+data was sequenced by a collaborator of the Farris lab, Dr. Yunlong Liu at the
+Indiana University School of Medicine Medical Genomics Core. The sequenced our
+samples and aligned them to the human genome using CellRanger. 
+
+Intronic reads are included in the count matrix. Over 95% of reads from each 
+sample were confidently mapped to the genome. A range of 6-37% of reads were 
+mapped antisense to genes, which is below the threshold of 40% for single-nucleus 
+samples aligned with Cell Ranger. 
+
+
+Sample information is below:
+
+AUD Samples: [S1,S5,S7,S8,S9,S10,S12,S16,S17,S18,S20,S22]
+Control Samples: [S2,S3,S4,S6,S11,S13,S14,S15,S19,S21,S23]
+Female Samples: [S4,S8,S14,S16]
+
+
+De-identified sample IDs used throughout analysis:
+
+S1 = 13346 = AUD
+S2 = 13350 = Control
+S3 = 13428 = Control
+S4 = 13475 = Control Female
+S5 = 13504 = AUD
+S6 = 13645 = Control
+S7 = 13246 = AUD
+S8 = 13234 = AUD Female
+S9 = 13271 = AUD
+S10 = 13296 = AUD
+S11 = 13298 = Control
+S12 = 13327 = AUD
+S13 = 13032 = Control
+S14 = 13149 = Control Female
+S15 = 13170 = Control
+S16 = 13189 = AUD Female
+S17 = 13172 = AUD
+S18 = 13193 = AUD
+S19 = 13048 = Control
+S20 = 13005 = AUD
+S21 = 13250 = Control
+S22 = 13211 = AUD
+S23 = 13414 = Control
+
+Sample IDs 13XXX correspond to NIH NeuroBioBank ID numbers correpsonding to the 
+repository at the University of Pittsburgh. More information can be obtained
+at this link: https://neurobiobank.nih.gov 
+
+```{r}
+####Workflow step 1####
+# IMPORT DATA
+# Import aligned data from sequencing core - use CellRanger .h5 raw and filtered
+# matrices
+
+# Specify input directory (where .h5 files currently are), and output directory
+input_dir <- "/Volumes/PortableSSD/Chrm_435_LiuYunlong_snRNAseq23_Aug2023_cellranger"
+output_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project"
+
+# Find all .h5 files, includes both raw and filtered matrices
+h5_files <- dir_ls(
+  input_dir,
+  regexp = "\\.h5$",
+  recurse = FALSE
+)
+
+if (length(h5_files) == 0) {
+  stop("No .h5 files found.")
+}
+
+# Extract sample names
+# Assumes:
+# S1_13XXX_AUD_raw_feature_bc_matrix.h5
+# S1_13XXX_AUD_filtered_feature_bc_matrix.h5
+sample_names <- basename(h5_files) |>
+  str_remove("_raw_feature_bc_matrix\\.h5$") |>
+  str_remove("_filtered_feature_bc_matrix\\.h5$") |>
+  str_remove("_molecule_info\\.h5$") |>
+  unique()
+
+message("Found ", length(sample_names), " unique samples.")
+
+
+# Create folders and copy files to new output location
+# This avoids accidentally altering or deleting the original files
+for (sample in sample_names) {
+  message("Processing sample: ", sample)
+  
+  sample_dir <- file.path(output_dir, sample)
+  dir_create(sample_dir)
+  
+  raw_file <- file.path(
+    input_dir,
+    paste0(sample, "_raw_feature_bc_matrix.h5")
+  )
+  filtered_file <- file.path(
+    input_dir,
+    paste0(sample, "_filtered_feature_bc_matrix.h5")
+  )
+
+  # copy raw file
+  if (file_exists(raw_file)) {
+    file_copy(
+      raw_file,
+      file.path(sample_dir, "raw_feature_bc_matrix.h5"),
+      overwrite = TRUE
+    )
+  } else {
+    warning("Missing raw file for ", sample)
+  }
+
+  # copy filtered file
+  if (file_exists(filtered_file)) {
+    file_copy(
+      filtered_file,
+      file.path(sample_dir, "filtered_feature_bc_matrix.h5"),
+      overwrite = TRUE
+    )
+  } else {
+    warning("Missing filtered file for ", sample)
+  }
+}
+
+message("Finished organizing sample folders.")
+```
+
+Workflow step 2
+SOUPX
+
+This block of code will remove ambient RNA contamination with SoupX, and will
+convert the SoupX outputs to .rds format. 
+
+```{r}
+####Workflow step 2####
+# SOUPX
+# Run SoupX on raw count data to remove ambient RNA contamination. 
+# Convert SoupX outputs to .rds format
+
+#specify your directories
+parent_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project"
+output_parent <- file.path(parent_dir, "SoupX_counts")
+dir_create(output_parent)
+
+# Find all the sample folders
+all_dirs <- dir_ls(parent_dir, type = "directory", recurse = FALSE)
+# Make sure you do not process the output folder as a sample
+all_dirs <- all_dirs[basename(all_dirs) != "SoupX_counts"]
+
+# Create a dataframe to store your contamination estimates
+# In SoupX, rho is the estimated proportion of observed counts attributable
+# to ambient RNA contaimnation
+# As your samples process, this table will be filled in
+rho_summary <- data.frame(
+  sample = character(),
+  rho = numeric()
+)
+
+# Loop through all samples, run SoupX on each sample
+for (sample_dir in all_dirs) {
+
+  #extract the name of the sample folder
+  sample_name <- basename(sample_dir)
+  message("Processing ", sample_name)
+  raw_h5 <- file.path(sample_dir, "raw_feature_bc_matrix.h5")
+  filtered_h5 <- file.path(sample_dir, "filtered_feature_bc_matrix.h5")
+ 
+   #this is where the corrected counts for each sample will be saved
+  out_dir <- file.path(output_parent, sample_name)
+
+  #skip samples that already have an output folder
+  if (dir_exists(out_dir)) {
+    message("Already processed: ", sample_name)
+    next
+  }
+  
+  #skip samples that have missing files
+  if (!file_exists(raw_h5) || !file_exists(filtered_h5)) {
+    warning("Missing raw or filtered file for: ", sample_name)
+    next
+  }
+
+  #The function Read10X_h5 reads the .h5 file
+  #These variable names use conventional SoupX terminology
+  
+  #transcript counts from called nuclei (filtered matrix)
+  toc <- Read10X_h5(filtered_h5)
+  #transcript counts from all droplets (raw matrix)
+  tod <- Read10X_h5(raw_h5)
+
+  #create a seurat object for SoupX to use
+  obj <- CreateSeuratObject(counts = toc)
+
+  #normalize your counts
+  obj <- NormalizeData(obj, verbose = FALSE)
+  #select genes with high variability 
+  obj <- FindVariableFeatures(obj, verbose = FALSE)
+  #transform your counts
+  obj <- ScaleData(obj, verbose = FALSE)
+  #dimensionality reduction
+  obj <- RunPCA(obj, verbose = FALSE)
+  #perform graph based clustering
+  #this are not the clusters for the final analysis
+  #these clusters help SoupX identify genes that should be absent from each cell type
+  obj <- FindNeighbors(obj, verbose = FALSE)
+  obj <- FindClusters(
+    obj,
+    resolution = 0.5, #moderate granularity
+    algorithm = 2, #Louvain algorithm with refinement
+    verbose = FALSE
+  )
+  
+  #create the SoupX object holding the raw and filtered matrices
+  sc <- SoupChannel(tod, toc)
+  #tell SoupX to use the clusters from your Seurat object above
+  sc <- setClusters(sc, setNames(obj$seurat_clusters, colnames(obj)))
+  #this is the contamination estimation step
+  #estimates the fraction of observed counts attributable to ambient RNA
+  #forceAccept can be useful when trying to get all samples to run in the loop,
+  #but you should inspect the estimates and diagnostics before moving on
+  sc <- autoEstCont(sc, doPlot = FALSE, forceAccept = TRUE)
+  #this assigns the estimated rho value to the variable in the dataframe you
+  #created earlier
+  rho <- sc$fit$rhoEst
+
+  #this code saves each sample's rho estimate
+  if (is.numeric(rho) && !is.na(rho)) {
+    message("Estimated contamination rho = ", round(rho, 4))
+
+    rho_summary <- bind_rows(
+      rho_summary,
+      data.frame(sample = sample_name, rho = rho)
+    )
+  } else {
+    warning("Could not extract numeric rho for: ", sample_name)
+  }
+
+  #this is where your SoupX-corrected counts are being saved 
+  #different genes can be adjusted by different amounts in the adjustCounts function
+  #roundToInt makes sure that the values stay as integer counts, discrete data
+  adjusted_counts <- adjustCounts(sc, roundToInt = TRUE)
+
+  #write the counts to a 10x-comaptible count matrix
+  #NOTE: this is not yet an .rds file
+  dir_create(out_dir)
+  write10xCounts(
+    path = out_dir,
+    x = adjusted_counts,
+    barcodes = colnames(adjusted_counts),
+    version = "3",
+    overwrite = TRUE
+  )
+
+  message("Saved adjusted matrix to ", out_dir)
+}
+
+#create a .csv with a summary of your contamination estimates
+write.csv(
+  rho_summary,
+  file = file.path(output_parent, "SoupX_rho_summary.csv"),
+  row.names = FALSE
+)
+
+#print any generated warnings
+#warnings()
+
+
+# ------Code below this line will convert the SoupX outputs to .rds files------
+#helper functions
+sample_id_from_dir <- function(path) {
+  return(basename(path))
+}
+
+logmsg <- function(...) {
+  cat(sprintf("[%s] %s\n", format(Sys.time(), "%F %T"), sprintf(...)))
+}
+
+#specify directories, create new folder for Cleaned RDS files per sample
+in_root  <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/SoupX_counts"
+out_root <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/SoupX_counts/Cleaned_PerSample"
+dir.create(out_root, recursive = TRUE, showWarnings = FALSE)
+
+#find the 10x outputs that you wrote
+cand <- list.dirs(in_root, recursive = TRUE, full.names = TRUE)
+has_10x <- function(d) all(file.exists(file.path(d, c("barcodes.tsv.gz",
+                                                      "features.tsv.gz",
+                                                      "matrix.mtx.gz"))))
+tenx_dirs <- cand[vapply(cand, has_10x, logical(1))]
+
+if (!length(tenx_dirs)) {
+  stop(" No 10x-formatted directories found under: ", in_root)
+}
+
+cat(sprintf(" Found %d 10x dirs. First few:\n- %s\n",
+            length(tenx_dirs), paste(head(tenx_dirs, 5), collapse = "\n- ")))
+
+#loop over all samples one at a time
+for (d in tenx_dirs) {
+  sid <- sample_id_from_dir(d)
+  out_rds <- file.path(out_root, paste0(sid, "_seurat.rds"))
+
+  if (file.exists(out_rds)) {
+    logmsg("Skipping %s — already exists", sid)
+    next
+  }
+
+  logmsg("Processing %s", sid)
+
+  mat <- Read10X(data.dir = d)
+  seurat_obj <- CreateSeuratObject(counts = mat, project = sid)
+  saveRDS(seurat_obj, file = out_rds)
+
+  logmsg(" Finished: %s", sid)
+}
+
+logmsg(" All samples converted to Seurat RDS.")
+
+
+```
+
+Workflow step 3
+ADD METADATA
+
+This block of code will add the sample metadata to the Seurat objects. The
+metadata is stored in a .csv. We will also use this chunk to create layers
+that hold the QC metrics, including percent ribosomal reads, percent mito
+reads, and number of features. 
+
+```{r}
+####Workflow step 3####
+# ADD METADATA
+# Add metadata to each sample .rds file, from .csv
+# This code will also create layers to hold QC metrics
+
+#specify your directories
+rds_dir    <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/SoupX_counts/Cleaned_PerSample"
+meta_csv   <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/CeA_metadata.csv"
+output_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/PerSample_WithMetadata"
+
+#create new folders for your output files
+annotated_dir <- file.path(output_dir, "annotated_rds")
+tables_dir    <- file.path(output_dir, "qc_tables")
+logs_dir      <- file.path(output_dir, "logs")
+
+dir.create(annotated_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(tables_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(logs_dir, recursive = TRUE, showWarnings = FALSE)
+
+excel_out   <- file.path(tables_dir, "SoupX_QC_Summary.xlsx")
+csv_out     <- file.path(tables_dir, "SoupX_QC_Summary.csv")
+session_out <- file.path(logs_dir, "sessionInfo.txt")
+
+overwrite_rds <- FALSE
+
+logmsg <- function(...) {
+  cat(sprintf("[%s] %s\n", format(Sys.time(), "%F %T"), sprintf(...)))
+}
+
+#add your metadata from csv
+meta <- read.csv(meta_csv, stringsAsFactors = FALSE)
+
+names(meta) <- trimws(names(meta))
+for (nm in names(meta)) {
+  if (is.character(meta[[nm]])) meta[[nm]] <- trimws(meta[[nm]])
+}
+
+if (!"sample" %in% names(meta)) {
+  stop("Metadata CSV must contain a column named 'sample'.")
+}
+
+setDT(meta)
+meta[, sample := toupper(sample)]
+
+if (anyDuplicated(meta$sample)) {
+  dup <- unique(meta$sample[duplicated(meta$sample)])
+  stop("Duplicate rows in metadata for sample: ", paste(dup, collapse = ", "))
+}
+
+#find your RDS files
+rds_files <- list.files(rds_dir, pattern = "\\.rds$", full.names = TRUE)
+
+if (!length(rds_files)) {
+  stop("No .rds files found in: ", rds_dir)
+}
+
+logmsg("Found %d RDS files", length(rds_files))
+
+#write some helper functions
+
+#the function get_assay will retrieve the RNA assay from the .rds file
+#if there is no RNA assay, it will use the .rds objects default assay
+
+get_assay <- function(obj) {
+  assay_names <- names(obj@assays)
+
+  if ("RNA" %in% assay_names) {
+    return("RNA")
+  }
+
+  SeuratObject::DefaultAssay(obj)
+}
+
+
+#the function ensure_qc_metrics will define mitochondrial and ribosomal genes
+#by their names, and if percent.mt and percent.ribo are not already included
+#in the metadata, it will calculate them for you
+ensure_qc_metrics <- function(obj) {
+  assay_use <- get_assay(obj)
+  DefaultAssay(obj) <- assay_use
+  
+  gene_names <- rownames(obj[[assay_use]])
+  
+  mt_pattern <- "^MT-|^mt-"
+  ribo_pattern <- "^(RPL|RPS|Rpl|Rps)"
+  
+  if (!"percent.mt" %in% colnames(obj[[]])) {
+    if (any(grepl(mt_pattern, gene_names))) {
+      obj[["percent.mt"]] <- PercentageFeatureSet(
+        obj,
+        pattern = mt_pattern,
+        assay = assay_use
+      )
+    } else {
+      obj$percent.mt <- NA_real_
+    }
+  }
+  
+  if (!"percent.ribo" %in% colnames(obj[[]])) {
+    if (any(grepl(ribo_pattern, gene_names))) {
+      obj[["percent.ribo"]] <- PercentageFeatureSet(
+        obj,
+        pattern = ribo_pattern,
+        assay = assay_use
+      )
+    } else {
+      obj$percent.ribo <- NA_real_
+    }
+  }
+  
+  obj
+}
+
+#this function adds the metadata for each sample to the per sample Seurat object
+add_sample_meta_to_obj <- function(obj, row_df) {
+  cols_to_add <- setdiff(names(row_df), "sample")
+  
+  for (nm in cols_to_add) {
+    obj[[nm]] <- row_df[[nm]][[1]]
+  }
+  
+  obj$sample <- row_df$sample[[1]]
+  obj
+}
+
+
+
+#this function will calculate the quartiles, min, and max for a vector
+qrow <- function(x) {
+  x <- as.numeric(x)
+  
+  c(
+    min = min(x, na.rm = TRUE),
+    Q1 = as.numeric(quantile(x, 0.25, na.rm = TRUE)),
+    median = median(x, na.rm = TRUE),
+    mean = mean(x, na.rm = TRUE),
+    Q3 = as.numeric(quantile(x, 0.75, na.rm = TRUE)),
+    max = max(x, na.rm = TRUE)
+  )
+}
+
+#this function will extract the sample id from the file names and the 
+#metadata column to align them
+extract_sample_id <- function(obj, file_name) {
+  meta_cols <- colnames(obj[[]])
+  
+  if ("sample" %in% meta_cols) {
+    sid <- unique(obj$sample)
+  } else if ("orig.ident" %in% meta_cols) {
+    sid <- unique(obj$orig.ident)
+  } else {
+    sid <- tools::file_path_sans_ext(basename(file_name))
+  }
+  
+  sid <- sid[1]
+  sid <- toupper(as.character(sid))
+  
+  ms_id <- str_extract(sid, "MS\\d{2,3}")
+  
+  if (!is.na(ms_id)) {
+    ms_id
+  } else {
+    sid
+  }
+}
+
+#this function will calculate the QC metrics per group, and produce a table
+summarize_group <- function(dt, group_col) {
+  dt <- as.data.table(dt)
+  
+  dt[, .(
+    cells = .N,
+    
+    nFeature_min    = min(nFeature_RNA, na.rm = TRUE),
+    nFeature_Q1     = as.numeric(quantile(nFeature_RNA, 0.25, na.rm = TRUE)),
+    nFeature_median = median(nFeature_RNA, na.rm = TRUE),
+    nFeature_mean   = mean(nFeature_RNA, na.rm = TRUE),
+    nFeature_Q3     = as.numeric(quantile(nFeature_RNA, 0.75, na.rm = TRUE)),
+    nFeature_max    = max(nFeature_RNA, na.rm = TRUE),
+    
+    percentMT_min    = min(percent.mt, na.rm = TRUE),
+    percentMT_Q1     = as.numeric(quantile(percent.mt, 0.25, na.rm = TRUE)),
+    percentMT_median = median(percent.mt, na.rm = TRUE),
+    percentMT_mean   = mean(percent.mt, na.rm = TRUE),
+    percentMT_Q3     = as.numeric(quantile(percent.mt, 0.75, na.rm = TRUE)),
+    percentMT_max    = max(percent.mt, na.rm = TRUE),
+    
+    percentRibo_min    = min(percent.ribo, na.rm = TRUE),
+    percentRibo_Q1     = as.numeric(quantile(percent.ribo, 0.25, na.rm = TRUE)),
+    percentRibo_median = median(percent.ribo, na.rm = TRUE),
+    percentRibo_mean   = mean(percent.ribo, na.rm = TRUE),
+    percentRibo_Q3     = as.numeric(quantile(percent.ribo, 0.75, na.rm = TRUE)),
+    percentRibo_max    = max(percent.ribo, na.rm = TRUE)
+  ), by = group_col]
+}
+
+#use these helper functions, loop over each sample one by one
+per_sample_rows <- list()
+pooled_tab <- NULL
+failed_files <- list()
+
+for (i in seq_along(rds_files)) {
+  f <- rds_files[i]
+  
+  logmsg("[%d/%d] Processing %s", i, length(rds_files), basename(f))
+  
+  tryCatch({
+    obj <- readRDS(f)
+    
+    sample_id <- extract_sample_id(obj, f)
+    idx <- match(sub("_.*", "", as.character(sample_id)), as.character(meta$sample))
+    
+    if (is.na(idx)) {
+      stop("No metadata match for sample ID: ", sample_id)
+    }
+    
+    
+    row_df <- meta[idx, , drop = FALSE]
+
+    obj <- ensure_qc_metrics(obj)
+
+    obj <- add_sample_meta_to_obj(obj, row_df)
+
+    
+    out_f <- if (overwrite_rds) {
+      f
+    } else {
+      file.path(
+        annotated_dir,
+        paste0(tools::file_path_sans_ext(basename(f)), "_annotated.rds")
+      )
+    }
+    
+    saveRDS(obj, out_f)
+    
+    nf <- obj$nFeature_RNA
+    pm <- obj$percent.mt
+    pr <- obj$percent.ribo
+    
+    # Calculate QC statistics
+    r1 <- qrow(obj$nFeature_RNA)
+    r2 <- qrow(obj$percent.mt)
+      r3 <- qrow(obj$percent.ribo)
+
+    # Give each statistic its intended column name
+    names(r1) <- paste0("nFeature_", names(r1))
+    names(r2) <- paste0("percentMT_", names(r2))
+    names(r3) <- paste0("percentRibo_", names(r3))
+
+    # Combine statistics into one named vector
+    qc_stats <- c(r1, r2, r3)
+
+    # Add one row per sample
+    per_sample_rows[[length(per_sample_rows) + 1]] <- data.frame(
+      sample_id = sample_id,
+      source_file = basename(f),
+      output_file = basename(out_f),
+      cells = ncol(obj),
+      Sex = if ("Sex" %in% names(row_df)) row_df$Sex else NA,
+      Disease = if ("Disease" %in% names(row_df)) row_df$Disease else NA,
+      as.list(qc_stats),
+      check.names = FALSE
+)
+    
+    pooled_tab <- rbind(
+      pooled_tab,
+      data.frame(
+        sample = obj$sample,
+        Sex = if ("Sex" %in% colnames(obj[[]])) obj$Sex else NA,
+        Disease = if ("Disease" %in% colnames(obj[[]])) obj$Disease else NA,
+        nFeature_RNA = as.numeric(nf),
+        percent.mt = as.numeric(pm),
+        percent.ribo = as.numeric(pr),
+        stringsAsFactors = FALSE
+      )
+    )
+    
+    logmsg("Annotated %s with %d cells", basename(f), ncol(obj))
+    
+    rm(obj)
+    gc()
+    
+  }, error = function(e) {
+    logmsg("ERROR processing %s: %s", basename(f), e$message)
+    failed_files[[length(failed_files) + 1]] <<- data.frame(
+      file = basename(f),
+      error = e$message
+    )
+  })
+}
+
+if (!length(per_sample_rows)) {
+  stop("No files were successfully processed.")
+}
+
+qc_df <- rbindlist(per_sample_rows, fill = TRUE)
+fwrite(qc_df, csv_out)
+
+#print the summary table of QC metrics per group, using the function qc_summary
+by_condition <- NULL
+by_sex <- NULL
+
+if (!is.null(pooled_tab)) {
+  if ("Disease" %in% names(pooled_tab)) {
+    by_disease <- summarize_group(pooled_tab, "Disease")
+  }
+  
+  if ("Sex" %in% names(pooled_tab)) {
+    by_sex <- summarize_group(pooled_tab, "Sex")
+  }
+}
+
+#create an excel file with a summary of the results from this block of code
+wb <- createWorkbook()
+
+addWorksheet(wb, "QC_Summary")
+writeData(wb, "QC_Summary", qc_df)
+freezePane(wb, "QC_Summary", firstRow = TRUE)
+
+if (!is.null(by_condition)) {
+  addWorksheet(wb, "Pooled_By_Disease")
+  writeData(wb, "Pooled_By_Disease", by_disease)
+  freezePane(wb, "Pooled_By_Disease", firstRow = TRUE)
+}
+
+if (!is.null(by_sex)) {
+  addWorksheet(wb, "Pooled_By_Sex")
+  writeData(wb, "Pooled_By_Sex", by_sex)
+  freezePane(wb, "Pooled_By_Sex", firstRow = TRUE)
+}
+
+if (length(failed_files)) {
+  failed_df <- rbindlist(failed_files, fill = TRUE)
+  
+  addWorksheet(wb, "Failed_Files")
+  writeData(wb, "Failed_Files", failed_df)
+  freezePane(wb, "Failed_Files", firstRow = TRUE)
+  
+  fwrite(failed_df, file.path(tables_dir, "Failed_Files.csv"))
+}
+
+for (sheet in sheets(wb)) {
+  setColWidths(wb, sheet, cols = 1:200, widths = "auto")
+}
+
+saveWorkbook(wb, excel_out, overwrite = TRUE)
+writeLines(capture.output(sessionInfo()), session_out)
+
+logmsg("Wrote Excel summary: %s", excel_out)
+logmsg("Wrote CSV summary: %s", csv_out)
+logmsg("Wrote session info: %s", session_out)
+logmsg("Done.")
+
+
+```
+
+Workflow step 4
+QC PLOTS
+
+This block of code will generate QC plots that will allow you to perform data 
+driven determination of qc thresholds. I will use nFeatures, percent.ribo, 
+and percent.mt. 
+
+```{r}
+####Workflow step 4####
+# QC PLOTS
+# Generate QC plots for nFeatures, percent.ribo, and percent.mt
+
+# specify your directories
+in_dir  <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/PerSample_WithMetadata/annotated_rds"
+out_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/QC_Plots"
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+#pre-set parameters for your violin plots
+file_pattern    <- "\\.rds$" 
+cap_per_sample  <- 10000 #limit 10,000 cells per sample to save memory
+seed_val        <- 42 #set seed
+include_points  <- TRUE
+point_alpha     <- 0.25
+point_size      <- 0.05
+violin_trim     <- TRUE #trims density tails to range of the observed data
+
+width_png  <- 36
+height_png <- 18
+dpi_val    <- 200
+
+logmsg <- function(...) {
+  cat(sprintf("[%s] %s\n", format(Sys.time(), "%F %T"), sprintf(...)))
+}
+
+#write some helper functions
+order_samples <- function(v) {
+  u <- unique(as.character(v))
+  nums <- suppressWarnings(as.integer(str_extract(u, "\\d+")))
+  
+  if (all(is.na(nums))) {
+    sort(u)
+  } else {
+    u[order(is.na(nums), nums, u)]
+  }
+}
+
+make_metric_plot <- function(dt, metric_name, ylab = NULL) {
+  d <- dt[, .(sample, value = get(metric_name))]
+  
+  if (is.null(ylab)) ylab <- metric_name
+  
+  ggplot(d, aes(x = sample, y = value)) +
+    geom_violin(trim = violin_trim) +
+    {
+      if (include_points) {
+        geom_point(
+          position = position_jitter(width = 0.2, height = 0),
+          alpha = point_alpha,
+          size = point_size
+        )
+      }
+    } +
+    labs(
+      title = paste0("All samples — ", metric_name),
+      x = NULL,
+      y = ylab
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      legend.position = "none",
+      axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+    )
+}
+
+#loop over all samples, one by one
+set.seed(seed_val)
+
+rds_files <- list.files(
+  in_dir,
+  pattern = file_pattern,
+  full.names = TRUE
+)
+
+if (!length(rds_files)) {
+  stop("No RDS files found in: ", in_dir)
+}
+
+logmsg("Found %d RDS files", length(rds_files))
+
+acc <- list()
+failed_files <- list()
+
+for (i in seq_along(rds_files)) {
+  f <- rds_files[i]
+  
+  logmsg("[%d/%d] Reading %s", i, length(rds_files), basename(f))
+  
+  tryCatch({
+    obj <- readRDS(f)
+    obj <- ensure_qc_metrics(obj)
+    
+    sid <- extract_sample_id(obj, f)
+    
+    vars_needed <- c("percent.mt", "percent.ribo", "nFeature_RNA")
+    missing_vars <- setdiff(vars_needed, colnames(obj[[]]))
+    
+    if (length(missing_vars)) {
+      stop("Missing required metadata columns: ", paste(missing_vars, collapse = ", "))
+    }
+    
+    df <- FetchData(obj, vars = vars_needed)
+    
+    n <- nrow(df)
+    if (n > cap_per_sample) {
+      keep <- sample.int(n, cap_per_sample)
+      df <- df[keep, , drop = FALSE]
+    }
+    
+    df$sample <- sid
+    df$source_file <- basename(f)
+    
+    acc[[length(acc) + 1]] <- as.data.table(df)
+    
+    rm(obj)
+    gc()
+    
+  }, error = function(e) {
+    logmsg("ERROR reading %s: %s", basename(f), e$message)
+    failed_files[[length(failed_files) + 1]] <<- data.frame(
+      file = basename(f),
+      error = e$message
+    )
+  })
+}
+
+if (!length(acc)) {
+  stop("No files were successfully processed.")
+}
+
+dt <- rbindlist(acc, use.names = TRUE, fill = TRUE)
+dt[, sample := factor(sample, levels = order_samples(sample))]
+
+# Save plotting table for reproducibility
+fwrite(dt, file.path(out_dir, "QC_plotting_data_downsampled.csv"))
+
+
+
+
+# pivot data to long format
+dt_long <- melt(
+  dt,
+  id.vars = c("sample", "source_file"),
+  measure.vars = c("percent.mt", "percent.ribo", "nFeature_RNA"),
+  variable.name = "metric",
+  value.name = "value"
+)
+
+fwrite(dt_long, file.path(out_dir, "QC_plotting_data_long.csv"))
+
+# create a violin plot with all 3 QC metrics
+p_all <- ggplot(dt_long, aes(x = sample, y = value)) +
+  geom_violin(trim = violin_trim) +
+  {
+    if (include_points) {
+      geom_point(
+        position = position_jitter(width = 0.2, height = 0),
+        alpha = point_alpha,
+        size = point_size
+      )
+    }
+  } +
+  facet_wrap(~ metric, ncol = 1, scales = "free_y") +
+  labs(
+    title = "QC violins across all samples",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none",
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    strip.background = element_rect(fill = "grey90"),
+    strip.text = element_text(face = "bold")
+  )
+
+ggsave(
+  file.path(out_dir, "ALL_SAMPLES_QC_violins_faceted.png"),
+  plot = p_all,
+  width = width_png,
+  height = height_png,
+  dpi = dpi_val,
+  limitsize = FALSE
+)
+
+ggsave(
+  file.path(out_dir, "ALL_SAMPLES_QC_violins_faceted.pdf"),
+  plot = p_all,
+  width = width_png,
+  height = height_png,
+  limitsize = FALSE
+)
+
+#create separate violin plots for each QC metric
+for (m in c("percent.mt", "percent.ribo", "nFeature_RNA")) {
+  p <- make_metric_plot(dt, m)
+  
+  out_stub <- paste0("ALL_SAMPLES_", gsub("\\.", "_", m), "_violin")
+  
+  ggsave(
+    file.path(out_dir, paste0(out_stub, ".png")),
+    plot = p,
+    width = width_png,
+    height = 20,
+    dpi = dpi_val,
+    limitsize = FALSE
+  )
+  
+  ggsave(
+    file.path(out_dir, paste0(out_stub, ".pdf")),
+    plot = p,
+    width = width_png,
+    height = 20,
+    limitsize = FALSE
+  )
+}
+
+if (length(failed_files)) {
+  failed_df <- rbindlist(failed_files, fill = TRUE)
+  fwrite(failed_df, file.path(out_dir, "failed_files.csv"))
+}
+
+writeLines(capture.output(sessionInfo()), file.path(out_dir, "sessionInfo.txt"))
+
+logmsg("Done. Outputs saved to: %s", out_dir)
+```
+
+Workflow step 5
+APPLY QC THRESHOLDS
+
+This block of code will apply the QC thresholds for nFeatures, percent.ribo, 
+and percent.mt determined from the QC violin plots generated in the previous
+block, and save new files that exclude nuclei not passing QC thresholds.
+
+
+```{r}
+####Workflow step 5####
+# APPLY QC THRESHOLDS
+# Filter data using QC thresholds determined by violin plots. 
+
+#specify your directories
+in_dir  <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/PerSample_WithMetadata/annotated_rds"
+out_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/QC_Filtered"
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# QC thresholds
+nfeature_min     <- 0 
+nfeature_max     <- 8750 #chosen from the QC violin plot to exclude nuclei with 
+                          #too many features, indicating potential doublets or
+                          #contaminated droplets
+percent_mt_max   <- 10 #chosen from the QC violin plot to exclude nuclei with
+                        #high numbers of mt RNA, likely indicating contamination
+                        #from cytoplasmic RNA, or low quality
+percent_ribo_max <- 5 #chosen from the QC violin plot to exclude nuclei with
+                        #high numbers of ribo RNA, likely indicating contamination
+                        #from cytoplasmic RNA, or indicating low quality samples
+
+# Reproducibility
+seed_val <- 1234
+set.seed(seed_val)
+
+logmsg <- function(...) {
+  cat(sprintf("[%s] %s\n", format(Sys.time(), "%F %T"), sprintf(...)))
+}
+
+#find your .rds files
+file_pattern <- "\\.rds$"
+files <- list.files(
+  in_dir,
+  pattern = file_pattern,
+  full.names = TRUE
+)
+
+if (!length(files)) {
+  stop("No RDS files found in: ", in_dir)
+}
+
+logmsg("Found %d RDS files", length(files))
+
+summary_list <- list()
+failed_list <- list()
+
+
+#write a helper function
+safe_count <- function(x, label) {
+  tab <- table(x)
+  if (label %in% names(tab)) {
+    as.integer(tab[[label]])
+  } else {
+    0L
+  }
+}
+
+#loop over all samples to filter by QC thresholds and remove nuclei
+for (i in seq_along(files)) {
+  f <- files[i]
+  
+  logmsg("[%d/%d] Processing %s", i, length(files), basename(f))
+  
+  tryCatch({
+    
+    obj <- readRDS(f)
+    
+    sample_id <- extract_sample_id(obj, f)
+    logmsg("Sample ID: %s", sample_id)
+    
+    obj <- ensure_qc_metrics(obj)
+    
+    n_before_qc <- ncol(obj)
+    
+    # Apply QC filters
+    obj_qc <- subset(
+      obj,
+      subset =
+        nFeature_RNA > nfeature_min &
+        nFeature_RNA < nfeature_max &
+        percent.mt < percent_mt_max &
+        percent.ribo < percent_ribo_max
+    )
+    
+    n_after_qc <- ncol(obj_qc)
+    
+    if (n_after_qc == 0) {
+      stop("No cells remained after QC filtering.")
+    }
+    
+    # Make sure sample_id exists
+    obj_qc$sample_id <- sample_id
+    
+    # Construct output filename
+    out_file <- file.path(
+      out_dir,
+      paste0(sample_id, "_QCfiltered.rds")
+    )
+
+    # Save filtered Seurat object
+    saveRDS(obj_qc, out_file)
+
+    logmsg(
+      "Saved %s: %d/%d cells retained",
+      basename(out_file),
+      n_after_qc,
+      n_before_qc
+    )
+
+    # Record filtering summary
+    summary_list[[length(summary_list) + 1]] <- data.frame(
+      sample = sample_id,
+      input_file = basename(f),
+      output_file = basename(out_file),
+      cells_before_qc = n_before_qc,
+      cells_after_qc = n_after_qc,
+      cells_removed = n_before_qc - n_after_qc,
+      percent_retained = round(
+        100 * n_after_qc / n_before_qc, 2
+      ),
+      stringsAsFactors = FALSE
+    )
+
+    rm(obj, obj_qc)
+    gc()
+
+  }, error = function(e) {
+
+    logmsg(
+      "ERROR processing %s: %s",
+      basename(f), e$message
+    )
+
+    failed_list[[length(failed_list) + 1]] <<- data.frame(
+      file = basename(f),
+      error = e$message,
+      stringsAsFactors = FALSE
+    )
+  })
+}
+
+# Save successful filtering summary
+if (length(summary_list)) {
+
+  summary_df <- do.call(rbind, summary_list)
+
+  write.csv(
+    summary_df,
+    file.path(out_dir, "QC_filtering_summary.csv"),
+    row.names = FALSE
+  )
+}
+
+# Save failed-file report
+if (length(failed_list)) {
+
+  failed_df <- do.call(rbind, failed_list)
+
+  write.csv(
+    failed_df,
+    file.path(out_dir, "QC_filtering_failed_files.csv"),
+    row.names = FALSE
+  )
+}
+
+# Save R session information
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(out_dir, "sessionInfo.txt")
+)
+
+logmsg("Finished processing all samples.")
+logmsg("Filtered objects and reports saved to: %s", out_dir)
+```
+
+Workflow step 6
+REMOVE DOUBLETS
+
+This block of code will classify and remove doublets. Each Seurat object will be
+converted to a SingleCellExperiment and scDblFinder will be used. I chose 
+scDblFinder because it requires minimal manual parameter tuning, and is 
+a well established Doublet tool for multi-sample datasets. scDblFinder will 
+compute thresholds on a per sample basis, since my samples represent different
+biological libraries.
+
+```{r}
+####Workflow step 6####
+# REMOVE DOUBLETS
+# Classify and remove doublets using scDblFinder
+
+#specify your directories
+in_dir  <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/QC_Filtered"
+out_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/QC_Filtered_Singlets"
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Reproducibility
+seed_val <- 1234
+set.seed(seed_val)
+
+logmsg <- function(...) {
+  cat(sprintf("[%s] %s\n", format(Sys.time(), "%F %T"), sprintf(...)))
+}
+
+#find RDS files
+file_pattern <- "\\.rds$"
+files <- list.files(
+  in_dir,
+  pattern = file_pattern,
+  full.names = TRUE
+)
+
+if (!length(files)) {
+  stop("No RDS files found in: ", in_dir)
+}
+
+logmsg("Found %d RDS files", length(files))
+
+summary_list <- list()
+failed_list <- list()
+
+#write a helper function
+safe_count <- function(x, label) {
+  tab <- table(x)
+  if (label %in% names(tab)) {
+    as.integer(tab[[label]])
+  } else {
+    0L
+  }
+}
+
+#loop over all samples, one by one
+for (i in seq_along(files)) {
+  f <- files[i]
+  
+  logmsg("[%d/%d] Processing %s", i, length(files), basename(f))
+  
+  tryCatch({
+    
+    obj <- readRDS(f)
+    
+    sample_id <- extract_sample_id(obj, f)
+    logmsg("Sample ID: %s", sample_id)
+    
+    obj <- ensure_qc_metrics(obj)
+    
+    n_before_qc <- ncol(obj)
+    
+    #re-apply QC filters
+    #serves as a fail-safe, allows you to double check that you applied the
+    #correct QC filters in workflow step 5
+    obj_qc <- subset(
+      obj,
+      subset =
+        nFeature_RNA > nfeature_min &
+        nFeature_RNA < nfeature_max &
+        percent.mt < percent_mt_max &
+        percent.ribo < percent_ribo_max
+    )
+    
+    n_after_qc <- ncol(obj_qc)
+    
+    if (n_after_qc == 0) {
+      stop("No cells remained after QC filtering.")
+    }
+    
+    # Make sure sample_id exists
+    obj_qc$sample_id <- sample_id
+    
+    # Convert to SingleCellExperiment
+    sce <- as.SingleCellExperiment(obj_qc)
+    
+    if (!"sample_id" %in% colnames(colData(sce))) {
+      colData(sce)$sample_id <- sample_id
+    }
+    
+    # Drop zero-count genes
+    keep_genes <- Matrix::rowSums(counts(sce)) > 0
+    sce <- sce[keep_genes, ]
+    
+    if (nrow(sce) == 0) {
+      stop("No genes remained after dropping zero-count genes.")
+    }
+    
+    # Run scDblFinder; Default settings allow the algorithm to estimate the
+    # expected proportion of doublets automatically, instead of inputting
+    # an expected proportion, which I do not know for my data
+    sce <- scDblFinder(
+      sce,
+      clusters = TRUE, #I am using cluster based detection, because from my previous
+      #downstream analysis/testing, I know that my clusters are well defined. I would also
+      #expect well defined clusters in the Central Amygdala, because it is a very small
+      #brain region with more simple cell types. Simple, well defined clusters are
+      #a better fit for cluster based doublet detection, because the algorithm
+      #can better represent doublets from distinct cell types
+      samples  = "sample_id",
+      BPPARAM  = SerialParam()
+    )
+    
+    # Add doublet calls back to Seurat
+    dbl_class <- setNames(
+      as.character(sce$scDblFinder.class),
+      colnames(sce)
+    )
+    
+    dbl_score <- setNames(
+      as.numeric(sce$scDblFinder.score),
+      colnames(sce)
+    )
+    
+    obj_qc$scDblFinder.class <- dbl_class[colnames(obj_qc)]
+    obj_qc$scDblFinder.score <- dbl_score[colnames(obj_qc)]
+    
+    # Subset singlets
+    cells_keep <- colnames(obj_qc)[obj_qc$scDblFinder.class == "singlet"]
+    obj_clean <- subset(obj_qc, cells = cells_keep)
+    
+    # Save cleaned object
+    out_file <- file.path(out_dir, paste0(sample_id, "_QCsinglets.rds"))
+    saveRDS(obj_clean, out_file)
+    
+    # Summaries
+    singlet_n <- safe_count(obj_qc$scDblFinder.class, "singlet")
+    doublet_n <- safe_count(obj_qc$scDblFinder.class, "doublet")
+    
+    summary_list[[length(summary_list) + 1]] <- data.frame(
+      sample = sample_id,
+      source_file = basename(f),
+      output_file = basename(out_file),
+      cells_before_qc = n_before_qc,
+      cells_after_qc = n_after_qc,
+      singlets = singlet_n,
+      doublets = doublet_n,
+      percent_kept_after_qc = round(100 * n_after_qc / n_before_qc, 2),
+      percent_doublet_after_qc = round(100 * doublet_n / n_after_qc, 2),
+      stringsAsFactors = FALSE
+    )
+    
+    logmsg(
+      " %s — QC kept %d/%d cells; singlets kept %d/%d QC cells",
+      sample_id,
+      n_after_qc,
+      n_before_qc,
+      singlet_n,
+      n_after_qc
+    )
+    
+    rm(obj, obj_qc, obj_clean, sce)
+    gc()
+    
+  }, error = function(e) {
+    
+    logmsg("ERROR processing %s: %s", basename(f), e$message)
+    
+    failed_list[[length(failed_list) + 1]] <<- data.frame(
+      file = basename(f),
+      error = e$message,
+      stringsAsFactors = FALSE
+    )
+  })
+}
+
+#save csv of doublet classification
+if (length(summary_list)) {
+  summary_df <- rbindlist(summary_list, fill = TRUE)
+  summary_file <- file.path(out_dir, "doublet_summary.csv")
+  fwrite(summary_df, summary_file)
+  logmsg("Saved summary: %s", summary_file)
+}
+
+#save csv of failed files
+if (length(failed_list)) {
+  failed_df <- rbindlist(failed_list, fill = TRUE)
+  failed_file <- file.path(out_dir, "failed_files.csv")
+  fwrite(failed_df, failed_file)
+  logmsg("Saved failed file log: %s", failed_file)
+}
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(out_dir, "sessionInfo.txt")
+)
+
+logmsg(" Finished all samples.")
+
+```
+
+
+Workflow step 7
+MERGE FILES
+
+This block of code will merge the per sample .rds files into one .rds file that
+holds all samples. 
+
+```{r}
+####Workflow step 7####
+# MERGE FILES
+# Combine all per sample rds files into one
+
+
+#specify the directory where your singlet rds files are
+rds_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/QC_Filtered_Singlets"
+out_dir <- "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/Merged_RDS"
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+#specify where you want the merged .rds to be saved, and the file name
+output_file <- file.path("/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/Merged_RDS", "all_samples_merged.rds")
+
+# If TRUE, this will remove other assays before merging to avoid merge problems
+keep_only_rna <- TRUE
+
+# load files 
+rds_files <- list.files(rds_dir, pattern = "\\.rds$", full.names = TRUE)
+
+if (length(rds_files) == 0) {
+  stop("No .rds files found in: ", rds_dir)
+}
+
+cat("Found", length(rds_files), "RDS files.\n")
+
+# load and prep objects 
+seurat_objs <- lapply(rds_files, function(file) {
+  sample_name <- tools::file_path_sans_ext(basename(file))
+  cat("Reading:", sample_name, "\n")
+  obj <- readRDS(file)
+  
+  # Add sample name from filename
+  obj$sample <- sample_name
+  obj$orig.ident <- sample_name
+  
+  # Make cell names unique before merging
+  obj <- RenameCells(obj, add.cell.id = sample_name)
+  
+  # Use RNA assay if available
+  assay_names <- names(obj@assays)
+  if ("RNA" %in% assay_names) {
+    DefaultAssay(obj) <- "RNA"
+  }
+  
+  # Optional: remove non-RNA assays to make merging simpler
+  if (keep_only_rna) {
+    assays_to_remove <- setdiff(names(obj@assays), "RNA")
+    for (assay_name in assays_to_remove) {
+      obj[[assay_name]] <- NULL
+    }
+    DefaultAssay(obj) <- "RNA"
+  }
+  
+  return(obj)
+})
+
+# merge objects
+cat("Merging all Seurat objects...\n")
+
+merged_obj <- Reduce(function(x, y) {
+  merge(x, y)
+}, seurat_objs)
+
+# check
+cat("Merged object contains:\n")
+cat("Cells:", ncol(merged_obj), "\n")
+cat("Genes:", nrow(merged_obj), "\n")
+cat("Samples:\n")
+print(table(merged_obj$sample))
+
+# save
+saveRDS(merged_obj, output_file)
+
+cat("Merged object saved to:\n", output_file, "\n")
+```
+
+
+Workflow step 8
+NORMALIZATION and TRANSFORMATION
+
+This block of code will perform normalization and transformation of the counts 
+using Seurat's NormalizeData function. Normalization accounts for differences
+in library size across cells and samples, and then transforms the expression
+values to a log scale to make them homoskedastic and reduce the range of 
+expression.
+
+```{r}
+####Workflow step 8####
+# NORMALIZATION and TRANSFORMATION 
+# Normalize and transform data using Seurat's NormalizeData
+
+all_samples_merged <- readRDS('/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/Merged_RDS/all_samples_merged.rds')
+
+#first, you need to join all of the RNA count layers from all the samples
+all_samples_merged[["RNA"]] <- JoinLayers(all_samples_merged[["RNA"]])
+
+#this normalizes the data using the default parameters
+#the default 'normalization.method' is "LogNormalize"
+#LogNormalize performs normalization using ln(1+CP(scale.factor))
+#the default 'scale.factor' is 10000, which means that "LogNormalize" is 
+#normalizing by 1+CP10K
+#Even though this is the normalization step, Seurat's LogNormalize
+#also log transforms the data while it normalizes it. 
+#Performing the normalization and transformation together helps simplify the 
+#analysis and make sure the data is homoskedastic
+#I decided to use the default parameters of LogNormalize after performing
+#a sensitivity analysis using this data in the Module 3 discussion post
+all_samples_merged <- NormalizeData(all_samples_merged, verbose = TRUE)
+
+```
+
+
+Workflow step 9
+FEATURE SELECTION
+
+This block of code will perform feature selection to find the top 2000 most
+highly variable genes using Seurat's FindVariableFeatures. 
+
+```{r}
+####Workflow step 9####
+# FEATURE SELECTION
+# Identify top 2000 most highly variable genes using Seurat's FindVariableFeatures. 
+
+#this will identify the top 2000 most variable genes
+#I chose 2000, but since I am interested in identifying complex cell types, 
+#I did test 2500 and 3000. Increasing the number of variable features did not 
+#improve the PCA and clustering, and the PCA and clustering was biologically
+#appropriate without increasing the number of features, so I decided to stick
+#with 2000 to avoid adding unnecessary noise to the data
+all_samples_merged <- FindVariableFeatures(all_samples_merged, nfeatures = 2000, verbose = TRUE)
+
+
+
+```
+
+
+
+Workflow step 10
+SCALE DATA FOR PCA
+
+This block of code will scale the data for PCA using Seurat's ScaleData. This
+centers the data around zero. This scaling standardizes the expression of
+each gene across cells, which is important so that the gene expression is 
+comparable during PCA. You only need to scale the genes that you selected
+with feature selection. 
+
+```{r}
+####Workflow step 10####
+# SCALE DATA FOR PCA
+# Scale the data for PCA using Seurat's ScaleData. 
+
+#Here I've used the default parameters for ScaleData, which scales only
+#the 2000 genes I identified with FindVariableFeatures, not all genes. 
+#Additionally, the default uses a linear model, which is appropriate and simple
+#since my data are log transformed and homoskedastic
+#I do not need to set any exclusionary criteria for the allowable range of 
+#expression values in the PCA; PCA can work with the full range of expression values,
+#just centered around zero. 
+all_samples_merged <- ScaleData(all_samples_merged, verbose = TRUE)
+
+```
+
+
+Workflow step 11
+DIMENSIONALITY REDUCTION and CLUSTERING
+
+This block of code will perform dimensionality reduction using PCA, 
+choose a number of PCs based on the elbow plots, and then perform graph 
+based clustering using the Louvain algorithm. 
+
+```{r}
+####Workflow step 11####
+# DIMENSIONALITY REDUCTION and CLUSTERING
+# Perform PCA and graph-based clustering. 
+
+#I have previously iterated over different PC values from 10-100. After
+#viewing the elbow plots, 20 PCs is the best choice for my dataset, to explain
+#most of the variance without adding extra noise. 
+all_samples_merged <- RunPCA(all_samples_merged, npcs = 20, verbose = TRUE)
+
+#Make variance plot for 20 PCs, 2000 features
+ElbowPlot(all_samples_merged)
+summary(all_samples_merged[["pca"]])
+# Get the standard deviations of the PCs (sdev) to create a scree plot
+# Extract the PCA results
+pca_variance <- all_samples_merged[["pca"]]@stdev^2  # Square the standard deviations to get variance
+pca_variance <- pca_variance / sum(pca_variance)  # Normalize to get proportion of variance
+# Create the scree plot
+plot(1:length(pca_variance), pca_variance, type = "b", pch = 19, 
+     xlab = "Principal Component", ylab = "Proportion of Variance Explained", 
+     main = "Scree Plot", col = "blue")
+# Calculate the cumulative variance explained
+cumulative_variance <- cumsum(pca_variance)
+# Plot the cumulative variance
+plot(1:length(cumulative_variance), cumulative_variance, type = "b", pch = 19, 
+     xlab = "Principal Component", ylab = "Cumulative Proportion of Variance Explained", 
+     main = "Cumulative Variance Explained, PC=20", col = "blue")
+
+#Performs kNN on PCA coordinates, and also creates a shared nearest neighbor graph
+#which is used in the next step by FindClusters
+#I will use dims=1:20 to indicate I want to use the 20PCs I identified above
+#I have not yet tuned 'k' for this dataset, but I plan to do so in BIOF556. For
+#now, I am using the default k.param = 20
+all_samples_merged <- FindNeighbors(all_samples_merged, dims = 1:20, verbose = TRUE)
+
+#This will run using the Louvain clustering algorithm. I am currently choosing
+#to use Louvain for the sake of memory and speed on my laptop. In the future,
+#and for BIOF556, I'm going to use the supercomputer in my lab to compare the
+#results of Louvain vs. Leiden. I do know that Leiden is the newer standard for
+#single-cell clustering, despite the fact that Louvain is still default in Seurat.
+#I have tuned my resolution parameter, previously trying a range from 0.2-1, and
+#have decided to use 0.2 for now. For my broadest analyses, I am interested in 
+#large, overarching cell types. A resolution of 0.2 in this dataset gives me 
+#the 7 main cell types of the brain in the CeA. In the future, I plan to perform
+#clustering again with a higher resolution to examine subtypes of cells, and I 
+#also plan to perform subclustering on the 7 large cell types I've identified. 
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.2, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.2") +
+  theme_classic()
+
+UMAP
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------
+The code below is supplemental; I used it to make sure that the suffixed gene
+names in my original CellRanger files matched the suffixed gene names in the 
+files I wrote with write10xCounts. I used chatgpt to help me figure out how
+to do this, because I had never encountered so many suffixed gene names before.
+
+```{r}
+library(Seurat)
+library(data.table)
+
+# Original H5 file supplied to SoupX
+raw_h5 <- "/Volumes/PortableSSD/Chrm_435_LiuYunlong_snRNAseq23_Aug2023_cellranger/S1_13346_AUD_raw_feature_bc_matrix.h5"
+
+# Read original feature names
+raw_counts <- Read10X_h5(raw_h5)
+raw_genes <- rownames(raw_counts)
+
+# Read the SoupX-generated feature file
+soupx_features <- fread(
+  "/Users/torikeefauver/Library/CloudStorage/OneDrive-UniversityofPittsburgh/Coursework/snRNA/Final Project/SoupX_counts/S1_13346_AUD/features.tsv.gz",
+  header = FALSE
+)
+
+soupx_genes <- soupx_features$V2
+
+# Compare the names
+identical(raw_genes, soupx_genes)
+
+# Count suffixes in each
+sum(grepl("\\.\\d+$", raw_genes))
+sum(grepl("\\.\\d+$", soupx_genes))
+
+
+```
+
+```{r}
+library(hdf5r)
+
+h5 <- H5File$new(raw_h5, mode = "r")
+
+# Inspect the HDF5 structure
+h5$ls()
+
+# For a standard 10x v3-format file:
+raw_ids <- h5[["matrix/features/id"]][]
+raw_names <- h5[["matrix/features/name"]][]
+
+# Count suffixes in the original names
+sum(grepl("\\.\\d+$", raw_names))
+
+# View examples
+head(raw_names[grepl("\\.\\d+$", raw_names)], 20)
+
+h5$close()
+```
+
