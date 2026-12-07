@@ -1,0 +1,4778 @@
+---
+title: "Final Project Part 3 - Laptop - Final3"
+output: html_document
+date: "2026-11-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+### Pre-workflow; Load and update all necessary packages
+suppressPackageStartupMessages({library(Seurat)
+library(tidyverse)
+library(scRNAseq)
+library(ggplot2)
+library(fs)
+library(stringr)  
+library(SoupX)
+library(Matrix)
+library(dplyr)
+library(DropletUtils)
+library(openxlsx)
+library(data.table)
+library(scDblFinder)
+library(scuttle)
+library(BiocParallel)
+library(tidyr)
+library(tibble)
+library(scales)
+library(dreamlet)
+library(edgeR)
+library(variancePartition)
+library(limma)
+library(readxl)
+library(ggrepel)
+library(enrichR)
+library(forcats)
+library(writexl)
+library(grid)
+  })
+```
+
+
+```{r}
+#### NOTE ####
+## In a separate script, I went through my workflow, and decided to remove nuclei
+## that were forming 2 weird neuron clusters that I was really struggling to 
+## annotate, and were coming almost entirely from one sample. This script starts
+## with the rds object where I already removed those nuclei 
+```
+
+
+```{r}
+####Workflow step 8####
+# NORMALIZATION and TRANSFORMATION 
+# Normalize and transform data using Seurat's NormalizeData
+
+all_samples_merged <- readRDS('/Volumes/PortableSSD/BIOF556 Final Project/Merged_RDS/all_samples_merged3.rds')
+
+#first, you need to join all of the RNA count layers from all the samples
+#all_samples_merged[["RNA"]] <- JoinLayers(all_samples_merged[["RNA"]])
+
+#this normalizes the data using the default parameters
+#the default 'normalization.method' is "LogNormalize"
+#LogNormalize performs normalization using ln(1+CP(scale.factor))
+#the default 'scale.factor' is 10000, which means that "LogNormalize" is 
+#normalizing by 1+CP10K
+#Even though this is the normalization step, Seurat's LogNormalize
+#also log transforms the data while it normalizes it. 
+#Performing the normalization and transformation together helps simplify the 
+#analysis and make sure the data is homoskedastic
+#I decided to use the default parameters of LogNormalize after performing
+#a sensitivity analysis using this data in the Module 3 discussion post
+all_samples_merged <- NormalizeData(all_samples_merged, verbose = TRUE)
+
+```
+
+
+Workflow step 9
+FEATURE SELECTION
+
+This block of code will perform feature selection to find the top 2000 most
+highly variable genes using Seurat's FindVariableFeatures. 
+
+```{r}
+####Workflow step 9####
+# FEATURE SELECTION
+# Identify top 2000 most highly variable genes using Seurat's FindVariableFeatures. 
+
+#this will identify the top 2000 most variable genes
+#I chose 2000, but since I am interested in identifying complex cell types, 
+#I did test 2500 and 3000. Increasing the number of variable features did not 
+#improve the PCA and clustering, and the PCA and clustering was biologically
+#appropriate without increasing the number of features, so I decided to stick
+#with 2000 to avoid adding unnecessary noise to the data
+all_samples_merged <- FindVariableFeatures(all_samples_merged, nfeatures = 2000, verbose = TRUE)
+
+```
+
+
+
+Workflow step 10
+SCALE DATA FOR PCA
+
+This block of code will scale the data for PCA using Seurat's ScaleData. This
+centers the data around zero. This scaling standardizes the expression of
+each gene across cells, which is important so that the gene expression is 
+comparable during PCA. You only need to scale the genes that you selected
+with feature selection. 
+
+```{r}
+####Workflow step 10####
+# SCALE DATA FOR PCA
+# Scale the data for PCA using Seurat's ScaleData. 
+
+#Here I've used the default parameters for ScaleData, which scales only
+#the 2000 genes I identified with FindVariableFeatures, not all genes. 
+#Additionally, the default uses a linear model, which is appropriate and simple
+#since my data are log transformed and homoskedastic
+#I do not need to set any exclusionary criteria for the allowable range of 
+#expression values in the PCA; PCA can work with the full range of expression values,
+#just centered around zero. 
+all_samples_merged <- ScaleData(all_samples_merged, verbose = TRUE)
+
+```
+
+
+Workflow step 11
+DIMENSIONALITY REDUCTION and CLUSTERING
+
+This block of code will perform dimensionality reduction using PCA, 
+choose a number of PCs based on the elbow plots, and then perform graph 
+based clustering using the Leiden algorithm. 
+
+```{r}
+####Workflow step 11####
+# DIMENSIONALITY REDUCTION and CLUSTERING
+# Perform PCA and graph-based clustering. 
+
+#I have previously iterated over different PC values from 10-100. After
+#viewing the elbow plots, 20 PCs is the best choice for my dataset, to explain
+#most of the variance without adding extra noise. 
+all_samples_merged <- RunPCA(all_samples_merged, npcs = 20, 
+                             seed.use = 123, features = NULL, verbose = TRUE)
+
+#Make variance plot for 20 PCs, 2000 features
+ElbowPlot(all_samples_merged)
+summary(all_samples_merged[["pca"]])
+# Get the standard deviations of the PCs (sdev) to create a scree plot
+# Extract the PCA results
+pca_variance <- all_samples_merged[["pca"]]@stdev^2  # Square the standard deviations to get variance
+pca_variance <- pca_variance / sum(pca_variance)  # Normalize to get proportion of variance
+# Create the scree plot
+plot(1:length(pca_variance), pca_variance, type = "b", pch = 19, 
+     xlab = "Principal Component", ylab = "Proportion of Variance Explained", 
+     main = "Scree Plot", col = "blue")
+# Calculate the cumulative variance explained
+cumulative_variance <- cumsum(pca_variance)
+# Plot the cumulative variance
+plot(1:length(cumulative_variance), cumulative_variance, type = "b", pch = 19, 
+     xlab = "Principal Component", ylab = "Cumulative Proportion of Variance Explained", 
+     main = "Cumulative Variance Explained, PC=20", col = "blue")
+
+#Performs kNN on PCA coordinates, and also creates a shared nearest neighbor graph
+#which is used in the next step by FindClusters
+#I will use dims=1:20 to indicate I want to use the 20PCs I identified above
+#I have not tuned 'k' for this dataset, because I have not noticed any issues 
+#with my downstream clusters. I am using the default k.param = 20
+all_samples_merged <- FindNeighbors(all_samples_merged, k.param = 20, reduction = "pca",
+                                    dims = 1:20, verbose = TRUE)
+
+#This will run using the Leiden clustering algorithm. 
+#I have tuned my resolution parameter, previously trying a range from 0.1-1, and
+#have decided to use 0.2 for now. Below, I test resolutions 0.1-1, and went 
+#back after annotation and decided I needed to increase to 0.7 in order to be
+#able to annotate properly
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.2, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.2_leiden") +
+  theme_classic()
+
+UMAP
+
+
+## test res 0.1----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.1, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.1_leiden") +
+  theme_classic()
+
+UMAP
+
+
+## test res 0.3----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.3, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.3_leiden") +
+  theme_classic()
+
+UMAP
+
+
+## test res 0.4----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.4, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.4_leiden") +
+  theme_classic()
+
+UMAP
+
+## test res 0.5----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.5, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.5_leiden") +
+  theme_classic()
+
+UMAP
+
+## test res 0.6----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.6, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.6_leiden") +
+  theme_classic()
+
+UMAP
+
+## test res 0.7----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.7, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.7_leiden") +
+  theme_classic()
+
+UMAP
+
+
+## test res 0.8----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.8, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.8_leiden") +
+  theme_classic()
+
+UMAP
+
+
+## test res 0.9----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.9, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.9_leiden") +
+  theme_classic()
+
+UMAP
+
+
+
+## test res 1.0----------------------------------------------------------------
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 1.0, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res1.0_leiden") +
+  theme_classic()
+
+UMAP
+
+
+```
+
+
+
+
+```{r}
+##TROUBLESHOOT CLUSTERS
+# Trying a few things to try and get slightly cleaner clusters
+
+# Reduce k.param to 15 --------------------------------------------------------
+
+#Performs kNN on PCA coordinates, and also creates a shared nearest neighbor graph
+#which is used in the next step by FindClusters
+#I will use dims=1:20 to indicate I want to use the 20PCs I identified above
+#I am using the k.param = 15
+all_samples_merged <- FindNeighbors(all_samples_merged, k.param = 15, reduction = "pca",
+                                    dims = 1:20, verbose = TRUE)
+
+#This will run using the Leiden clustering algorithm, resolution 0.2
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.2, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 20-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.2_leiden") +
+  theme_classic()
+
+UMAP
+
+
+####RESULT OF k.param = 15
+# No change in the UMAP
+
+
+
+# Reduce PCs to 15 ------------------------------------------------------------
+
+#Performs kNN on PCA coordinates, and also creates a shared nearest neighbor graph
+#which is used in the next step by FindClusters
+#I will use dims=1:15 to indicate I want to use only 15PCs
+#I am using the default k.param = 20
+all_samples_merged <- FindNeighbors(all_samples_merged, k.param = 20, reduction = "pca",
+                                    dims = 1:15, verbose = TRUE)
+
+#This will run using the Leiden clustering algorithm, resolution 0.2
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.2, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 15-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:15, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_k20_pc15_res0.2_leiden") +
+  theme_classic()
+
+UMAP
+
+
+
+# Increase PCs to 25 ------------------------------------------------------------
+
+all_samples_merged <- RunPCA(all_samples_merged, npcs = 25, 
+                             seed.use = 123, features = NULL, verbose = TRUE)
+
+all_samples_merged <- FindNeighbors(all_samples_merged, k.param = 20, reduction = "pca",
+                                    dims = 1:25, verbose = TRUE)
+
+#This will run using the Leiden clustering algorithm, resolution 0.2
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.2, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+#This creates the UMAP graph, a 2D representation of the 25-dimensional PCA
+#The UMAP is solely for visualization
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:25, seed.use = 123,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_k20_pc25_res0.2_leiden") +
+  theme_classic()
+
+UMAP
+
+#------------------------------------------------------------------------------
+## Reset PCs to 20 since 15 and 25 did not improve 
+## Decrease min.dist on the UMAP so that the streaks go away
+## This ended up being my final decision for my UMAP
+## k=20, n.neighbors = 30, min.dist = 0.15, res = 0.7
+
+
+all_samples_merged <- RunPCA(all_samples_merged, npcs = 20, 
+                             seed.use = 123, features = NULL, verbose = TRUE)
+
+all_samples_merged <- FindNeighbors(all_samples_merged, k.param = 20, reduction = "pca",
+                                    dims = 1:20, verbose = TRUE)
+
+#This will run using the Leiden clustering algorithm. 
+#Res 0.7 is the best for this dataset
+all_samples_merged <- FindClusters(all_samples_merged, resolution = 0.7, 
+                                   algorithm = 4, leiden_method = "leidenbase",
+                                   random.seed = 123, verbose = TRUE)
+
+all_samples_merged <- RunUMAP(all_samples_merged, dims = 1:20, seed.use = 123,
+                              n.neighbors = 30, min.dist = 0.15,
+                              reduction = "pca", verbose = TRUE, return.model = TRUE)
+
+#this creates a plot where you can visualize and see the UMAP
+UMAP <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "seurat_clusters",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 7,
+) +
+  ggtitle("umap_pc20_res0.7__k20_n.neighbors30_min.dist0.15_leiden") +
+  theme_classic()
+
+UMAP
+  
+
+```
+
+
+
+
+
+
+
+
+```{r}
+####Workflow step 12####
+# VIEW UMAPS by SAMPLE, SEX, and DISEASE
+
+# View UMAPs grouped by sample contribution -------------------------------
+
+unique(sapply(strsplit(as.character(all_samples_merged$sample), "_"), `[`, 3))
+
+all_samples_merged$Disease <- sapply(
+  strsplit(as.character(all_samples_merged$sample), "_"),
+  `[`,
+  3)
+
+umap_sample <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "sample",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7
+) +
+  ggtitle("umap_sample") +
+  scale_color_discrete(
+    labels = function(x) sub("_.*", "", x)
+  ) +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_sample
+
+
+
+# View sample cluster information as bar graph ----------------------------
+
+# Make sure identities are clusters
+Idents(all_samples_merged) <- all_samples_merged$seurat_clusters
+
+# Extract metadata
+meta <- all_samples_merged@meta.data
+
+# Count cells per cluster per sample
+cluster_sample_counts <- meta %>%
+  group_by(seurat_clusters, sample_id) %>%
+  summarise(n_cells = n(), .groups = "drop")
+
+# Convert to percentages within each cluster
+cluster_sample_percent <- cluster_sample_counts %>%
+  group_by(seurat_clusters) %>%
+  mutate(percent = 100 * n_cells / sum(n_cells))
+
+# Plot
+ggplot(cluster_sample_percent,
+       aes(x = factor(seurat_clusters),
+           y = percent,
+           fill = sample_id)) +
+  geom_bar(stat = "identity", position = "stack") +
+  labs(
+    x = "Cluster",
+    y = "Percent of Cells",
+    title = "Sample Composition of Each Cluster"
+  ) +
+  scale_fill_discrete(
+    labels = function(x) sub("_.*", "", x)
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    legend.position = "right"
+  )
+
+
+# List of samples present in each cluster ---------------------------------
+
+# List the samples present in each cluster
+samples_by_cluster <- meta %>%
+  group_by(seurat_clusters) %>%
+  summarise(
+    samples = paste(sort(unique(sample)), collapse = ", "),
+    .groups = "drop"
+  )
+
+samples_by_cluster
+
+
+# Recover disease metadata (at some point it got overwritten with NAs)----------
+metadata <- read.csv(
+  "/Volumes/PortableSSD/BIOF556 Final Project/CeA_metadata.csv",
+  stringsAsFactors = FALSE
+)
+
+# Inspect sample-to-disease assignments
+head(metadata[, c("sample", "Disease")])
+
+# Check disease groups
+table(metadata$Disease)
+
+# Compare sample IDs in both datasets
+unique(all_samples_merged$sample_id)
+
+unique(metadata$sample)
+
+
+disease_mapping <- unique(
+  metadata[, c("sample", "Disease")]
+)
+
+# Check for duplicate sample assignments
+anyDuplicated(disease_mapping$sample)
+
+
+# Match disease assignments to individual nuclei
+new_disease <- disease_mapping$Disease[
+  match(
+    all_samples_merged$sample_id,
+    disease_mapping$sample
+  )
+]
+
+# Check for unmatched samples BEFORE overwriting
+table(new_disease, useNA = "always")
+
+
+
+all_samples_merged$Disease <- new_disease
+
+# Verify
+table(all_samples_merged$Disease)
+
+
+
+# View UMAP clusters split by disease  ------------------------------------
+
+
+umap_disease <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "Disease",
+  label = FALSE,
+  repel = TRUE,
+  cols = c("orange", "black"),
+) +
+  ggtitle("umap_disease") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7,
+    color="black"
+  )
+
+umap_disease
+
+
+# Bar plot by disease -----------------------------------------------------
+
+# Make sure identities are clusters
+Idents(all_samples_merged) <- all_samples_merged$seurat_clusters
+
+# Extract metadata
+meta <- all_samples_merged@meta.data
+
+# Count cells per cluster per sample
+cluster_sample_counts <- meta %>%
+  group_by(seurat_clusters, Disease) %>%
+  summarise(n_cells = n(), .groups = "drop")
+
+# Convert to percentages within each cluster
+cluster_sample_percent <- cluster_sample_counts %>%
+  group_by(seurat_clusters) %>%
+  mutate(percent = 100 * n_cells / sum(n_cells))
+
+# Plot
+ggplot(cluster_sample_percent,
+       aes(x = factor(seurat_clusters),
+           y = percent,
+           fill = Disease)) +
+  geom_bar(stat = "identity", position = "stack") +
+  labs(
+    x = "Cluster",
+    y = "Percent of Cells",
+    title = "Disease Composition of Each Cluster"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    legend.position = "right"
+  ) + scale_fill_manual(values = c("orange","black"))
+
+
+# Double check recorded sex of samples using expression of sex genes
+# Make violin plots to determine sex of samples ---------------------------
+
+VlnPlot(
+  all_samples_merged,
+  features = "UTY",
+  group.by = "sample",
+  pt.size = 0
+) +
+  NoLegend() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+VlnPlot(
+  all_samples_merged,
+  features = "XIST",
+  group.by = "sample",
+  pt.size = 0
+) +
+  NoLegend() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+###Info from both plots tells us samples 4, 8, 14, and 16 are female
+
+
+
+# View UMAP labelled by sex ----------------------------------------------
+
+umap_sex <- DimPlot(
+  all_samples_merged,
+  reduction = "umap",
+  group.by = "Sex",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7,
+) +
+  ggtitle("umap_sex") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_sex
+
+
+
+# Bar plot by Sex ---------------------------------------------------------
+
+
+# Count cells per cluster per sex
+cluster_sex_counts <- meta %>%
+  group_by(seurat_clusters, Sex) %>%
+  summarise(n_cells = n(), .groups = "drop")
+
+# Convert to percentages within each cluster
+cluster_sex_percent <- cluster_sex_counts %>%
+  group_by(seurat_clusters) %>%
+  mutate(percent = 100 * n_cells / sum(n_cells))
+
+
+
+ggplot(cluster_sex_percent,
+       aes(x = factor(seurat_clusters),
+           y = percent,
+           fill = Sex)) +
+  geom_bar(stat = "identity", position = "stack") +
+  labs(
+    x = "Cluster",
+    y = "Percent of Cells",
+    title = "Sex Composition of Each Cluster"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    legend.position = "right"
+  ) 
+
+
+
+# Examine QC metrics of each cluster to identify possible low quality clusters
+# Make violin plots for percent.mt info of each cluster ------------------------
+
+VlnPlot(
+  all_samples_merged,
+  features = "percent.mt",
+  group.by = "seurat_clusters",
+  pt.size = 0
+)
+
+VlnPlot(
+  all_samples_merged,
+  features = "percent.ribo",
+  group.by = "seurat_clusters",
+  pt.size = 0
+)
+
+VlnPlot(
+  all_samples_merged,
+  features = "nFeature_RNA",
+  group.by = "seurat_clusters",
+  pt.size = 0
+)
+
+VlnPlot(
+  all_samples_merged,
+  features = "nCount_RNA",
+  group.by = "seurat_clusters",
+  pt.size = 0
+)
+
+# View UMAP labeled by QC metrics-----------------------------------------------
+
+umap_mt <- FeaturePlot(
+  all_samples_merged,
+  reduction = "umap",
+  features = "percent.mt",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7,
+) +
+  ggtitle("umap_mt") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_mt
+
+
+umap_ribo <- FeaturePlot(
+  all_samples_merged,
+  reduction = "umap",
+  features = "percent.ribo",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7,
+) +
+  ggtitle("umap_ribo") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_ribo
+
+
+umap_nFeature <- FeaturePlot(
+  all_samples_merged,
+  reduction = "umap",
+  features = "nFeature_RNA",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7,
+) +
+  ggtitle("umap_nFeature") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_nFeature
+
+
+umap_nCount <- FeaturePlot(
+  all_samples_merged,
+  reduction = "umap",
+  features = "nCount_RNA",
+  label = FALSE,
+  repel = FALSE,
+  label.size = 7,
+) +
+  ggtitle("umap_nCount") +
+  geom_text(
+    data = data.frame(
+      x = Embeddings(all_samples_merged, "umap")[, 1],
+      y = Embeddings(all_samples_merged, "umap")[, 2],
+      cluster = Idents(all_samples_merged)
+    ) |>
+      dplyr::group_by(cluster) |>
+      dplyr::summarise(
+        x = median(x),
+        y = median(y)
+      ),
+    aes(x = x, y = y, label = cluster),
+    inherit.aes = FALSE,
+    size = 7
+  )
+
+umap_nCount
+
+
+```
+
+
+
+```{r}
+####Workflow step 13####
+# INSPECT CANDIDATE MARKER GENES for EACH CLUSTER
+# Use Seurat's FindAllMarkers
+
+Idents(all_samples_merged) <- all_samples_merged$seurat_clusters
+all_samples_merged_markers <- FindAllMarkers(
+  all_samples_merged,
+  only.pos = TRUE, #Only return markers that are expressed MORE in the cluster 
+ # compared to other cell types (positively expressed)
+  min.pct = 0.25, #Only return markers that are expressed in a minimum of 25% 
+ # of cells in the cluster
+  logfc.threshold = 0.25 #Only return markers that have a positive log2FC of at 
+  # least 0.25 compared to all other cells
+)
+
+all_samples_merged_markers_filtered <- all_samples_merged_markers %>%
+  filter(p_val_adj < 0.05) %>%
+  group_by(cluster) %>%
+  slice_max(n = 50, order_by = avg_log2FC)
+dir.create(
+  "/media/farrislab/PortableSSD/BIOF556 Final Project/Cluster_Annotation",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+write.csv(all_samples_merged_markers_filtered,
+          file = "/media/farrislab/PortableSSD/BIOF556 Final Project/Cluster_Annotation/all_samples_merged_cluster_markers3.csv",
+          row.names = FALSE)
+
+
+# Open the find all markers csv and look for good marker genes for each of your clusters
+# Add those marker genes, along with any cannonical marker genes you want to use
+# from the literature, to the gene list below
+
+# Make violin plot to get cluster identities ------------------------------
+
+
+genes <- c(
+  "RBFOX3", "GAD1", "SLC30A3",
+  "MOBP", "PDGFRA",
+  "CLDN5", "AQP4", "P2RY12",
+  "PTPRC", "SKAP1")
+  
+  #"MRC1", 
+  #"CD163", "LYVE1", "CD209",
+  #"CD4", "FOXP3", "NCAM1",
+ # "CD3D", "CD3E", "CD3G",
+ # "IL7R"
+#)
+
+# Check which genes are present
+genes_present <- genes[genes %in% rownames(all_samples_merged)]
+genes_missing <- setdiff(genes, genes_present)
+
+print(genes_missing)
+
+# Violin plot by cluster
+violin_celltypemarkers <- VlnPlot(
+  all_samples_merged,
+  features = genes_present,
+  group.by = "seurat_clusters",
+  pt.size = 0,
+  ncol = 3,
+  stack = TRUE, 
+  flip = TRUE
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+violin_celltypemarkers
+
+
+genes <- c(
+  "ITGAM","PTPRC","SLC30A3",
+  "VIP","DRD1","SKAP1","PTHLH","PVALB",
+  "SST","FREM1", "PENK", "LHX9")
+  
+  #"MRC1", 
+  #"CD163", "LYVE1", "CD209",
+  #"CD4", "FOXP3", "NCAM1",
+ # "CD3D", "CD3E", "CD3G",
+ # "IL7R"
+#)
+
+# Check which genes are present
+genes_present <- genes[genes %in% rownames(all_samples_merged)]
+genes_missing <- setdiff(genes, genes_present)
+
+print(genes_missing)
+
+# Violin plot by cluster
+violin_celltypemarkers <- VlnPlot(
+  all_samples_merged,
+  features = genes_present,
+  group.by = "seurat_clusters",
+  pt.size = 0,
+  ncol = 3,
+  stack = TRUE, 
+  flip = TRUE
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+violin_celltypemarkers
+
+
+exc_neurons<- FeaturePlot(all_samples_merged, features = "SLC17A6")
+exc_neurons
+exc_neurons2<- FeaturePlot(all_samples_merged, features = "SLC30A3")
+exc_neurons2
+
+inh_neurons<- FeaturePlot(all_samples_merged, features = "GAD1")
+inh_neurons
+
+vip_neurons <- FeaturePlot(all_samples_merged, features = "VIP")
+vip_neurons
+
+chandelier <- FeaturePlot(all_samples_merged, features = "PTHLH")
+chandelier
+
+drd1_neurons <- FeaturePlot(all_samples_merged, features = "DRD1")
+drd1_neurons
+
+oligos<- FeaturePlot(all_samples_merged, features = "MOBP")
+oligos
+
+astros<- FeaturePlot(all_samples_merged, features = "GFAP")
+astros
+
+microglia<- FeaturePlot(all_samples_merged, features = "CX3CR1")
+microglia
+
+immune<- FeaturePlot(all_samples_merged, features = "SKAP1")
+immune
+
+opcs<- FeaturePlot(all_samples_merged, features = "PDGFRA")
+opcs
+
+endos<- FeaturePlot(all_samples_merged, features = c("CLDN5","FLT1"))
+endos
+
+
+
+```
+
+
+
+
+
+```{r}
+
+####Workflow Step 14####
+# ANNOTATE CELL TYPES
+## Add cell types to Seurat object
+
+
+#this code is taking the matrix positions and you are manually telling it which
+#label to give each cluster based on the violin plot from above
+cluster_map <- data.frame(
+  seurat_clusters = c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                      14,15,16,17,18,19,20,21,22,23,24),
+  cluster_celltype = c(
+    "Oligodendrocytes",
+    "Oligodendrocytes",
+    "OPCs",
+    "Astrocytes",
+    "Microglia",
+    "Astrocytes",
+    "Astrocytes",
+    "Inhibitory Neurons",
+    "Microglia",
+    "Excitatory Neurons",
+    "Inhibitory Neurons",
+    "Excitatory Neurons",
+    "Inhibitory Neurons",
+    "Inhibitory Neurons",
+    "Inhibitory Neurons",
+    "Oligodendrocytes",
+    "Endothelial Cells",
+    "Inhibitory Neurons",
+    "Microglia",
+    "Astrocytes",
+    "Oligodendrocytes",
+    "OPCs",
+    "Infiltrating Myeloid Cells",
+    "Infiltrating Myeloid Cells"
+  )
+)
+
+cat("\n================ cluster CLUSTERS ================\n")
+
+all_samples_merged$seurat_clusters <- as.character(all_samples_merged$seurat_clusters)
+
+all_samples_merged$cluster_celltype <- cluster_map$cluster_celltype[
+  match(all_samples_merged$seurat_clusters, cluster_map$seurat_clusters)
+]
+cat("\n================ SEURAT CLUSTERS ================\n")
+
+cluster_clusters <- sort(as.character(unique(all_samples_merged$seurat_clusters)))
+expected_cluster <- as.character(cluster_map$seurat_clusters)
+
+cat("Number of clusters found:", length(cluster_clusters), "\n")
+cat("Cluster IDs:\n")
+print(cluster_clusters)
+
+cat("\nCells per cluster:\n")
+print(table(all_samples_merged$seurat_clusters))
+
+cat("\nCell types per cluster:\n")
+print(table(all_samples_merged$seurat_clusters, all_samples_merged$cluster_celltype))
+
+
+
+
+
+
+#saveRDS(
+ # all_samples_merged,
+ # file = "/media/farrislab/PortableSSD/BIOF556 Final Project/Merged_RDS/all_samples_merged_final3.rds"
+#)
+
+## Make figures for Final Project Assignment 3
+
+
+## Bar plot with inhibitory neurons combined ----------------------------------
+
+# Extract metadata
+cell_meta <- all_samples_merged@meta.data
+
+# Reverse cell type stacking order
+cell_meta$cluster_celltype <- factor(
+  cell_meta$cluster_celltype,
+  levels = rev(unique(cell_meta$cluster_celltype))
+)
+
+# Count nuclei per disease group and cell type
+cell_proportions <- cell_meta %>%
+  group_by(Disease, cluster_celltype) %>%
+  summarise(
+    n_cells = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(Disease) %>%
+  mutate(
+    proportion = n_cells / sum(n_cells)
+  ) %>%
+  ungroup()
+
+cell_proportions$Disease <- factor(
+  cell_proportions$Disease,
+  levels = c("AUD", "Control"),
+  labels = c("AUD", "CON")
+)
+
+# Check existing cell types
+unique(cell_proportions$cluster_celltype)
+
+# Specify desired order
+celltype_order <- c("Inhibitory Neurons",
+                    "Excitatory Neurons",
+                    "Oligodendrocytes",
+                    "OPCs",
+                    "Endothelial Cells",
+                    "Astrocytes",
+                    "Microglia",
+                    "Infiltrating Myeloid Cells")
+
+# Convert to factor
+cell_proportions$cluster_celltype <- factor(
+  cell_proportions$cluster_celltype,
+  levels = celltype_order
+)
+
+celltype_colors <- c(
+  "Inhibitory Neurons" = "#2D8A56",
+  "Excitatory Neurons" = "#B02122",
+  "Oligodendrocytes" = "#5054A3",
+  "OPCs" = "#AEC7E8",
+  "Endothelial Cells" = "#B67DB5",
+  "Astrocytes" = "#FFEC6F",
+  "Microglia" = "#7F7F7F",
+  "Infiltrating Myeloid Cells" = "#D9A3C7"
+)
+
+
+barplot_cellproportions <- ggplot(
+  cell_proportions,
+  aes(
+    x = Disease,
+    y = proportion,
+    fill = cluster_celltype
+  )
+) +
+  geom_bar(
+  stat = "identity",
+  position = position_stack(reverse = TRUE),
+  width = 0.7
+
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    breaks = seq(0, 1, 0.25),
+    labels = scales::number_format(accuracy = 0.01),
+    expand = c(0, 0)
+  ) +
+  scale_fill_manual(
+  values = celltype_colors
+) +
+  labs(
+    title = "Cell Proportion",
+    x = NULL,
+    y = NULL,
+    fill = "Cell Type"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 13
+    ),
+    axis.text = element_text(
+      size = 11,
+      color = "black"
+    ),
+    axis.title = element_text(size = 11),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 10),
+    legend.position = "right"
+  )
+
+barplot_cellproportions
+
+
+
+## Heat map with inhibitory neurons combined ----------------------------------
+
+# Map full Seurat cell-type names to abbreviations
+celltype_mapping <- c(
+ "Inhibitory Neurons" = "INH",
+  "Excitatory Neurons" = "EXC",
+  "Oligodendrocytes" = "OLI",
+  "OPCs" = "OPC",
+  "Endothelial Cells" = "END",
+  "Astrocytes" = "AST",
+  "Microglia" = "MIC",
+  "Infiltrating Myeloid Cells" = "MYE"
+ )
+
+# Define marker genes
+marker_genes <- c(
+  "INH" = "GAD1",
+  "EXC" = "SLC30A3",
+  "OLI" = "MOBP",
+  "OPC" = "PDGFRA",
+  "END" = "CLDN5",
+  "AST" = "AQP4",
+  "MIC" = "P2RY12",
+  "MYE" = "SKAP1"
+)
+
+# Check actual cell types
+unique(all_samples_merged$cluster_celltype)
+
+# Check for missing cell types
+missing_celltypes <- setdiff(
+  names(celltype_mapping),
+  unique(as.character(all_samples_merged$cluster_celltype))
+)
+
+if (length(missing_celltypes) > 0) {
+  stop(
+    paste(
+      "These cell types were not found in your Seurat object:",
+      paste(missing_celltypes, collapse = ", ")
+    )
+  )
+}
+
+# Check marker genes
+missing_genes <- setdiff(
+  unname(marker_genes),
+  rownames(all_samples_merged)
+)
+
+if (length(missing_genes) > 0) {
+  stop(
+    paste(
+      "These marker genes were not found:",
+      paste(missing_genes, collapse = ", ")
+    )
+  )
+}
+
+avg_expression <- AverageExpression(
+  all_samples_merged,
+  assays = "RNA",
+  features = unname(marker_genes),
+  group.by = "cluster_celltype",
+  layer = "data",
+  verbose = FALSE
+)
+
+avg_matrix <- avg_expression$RNA
+
+# Rename columns using cell-type abbreviations
+colnames(avg_matrix) <- unname(
+  celltype_mapping[colnames(avg_matrix)]
+)
+
+# Convert matrix to long-format dataframe
+heatmap_data <- as.data.frame(avg_matrix) %>%
+  rownames_to_column("marker") %>%
+  pivot_longer(
+    cols = -marker,
+    names_to = "cell_type",
+    values_to = "expression"
+  )
+
+# Set desired ordering
+celltype_order <- names(marker_genes)
+
+heatmap_data$cell_type <- factor(
+  heatmap_data$cell_type,
+  levels = rev(celltype_order)
+)
+
+heatmap_data$marker <- factor(
+  heatmap_data$marker,
+  levels = unname(marker_genes)
+)
+
+# Set color scale maximum
+max_color <- 4
+
+# Create heatmap
+marker_heatmap <- ggplot(
+  heatmap_data,
+  aes(
+    x = marker,
+    y = cell_type,
+    fill = expression
+  )
+) +
+  geom_tile(
+    color = "black",
+    linewidth = 0.3
+  ) +
+
+  scale_fill_gradientn(
+    colors = c(
+      "#FFF7F5",
+      "#F8C5B8",
+      "#F15A43",
+      "#B5121B",
+      "#5B0010"
+    ),
+    limits = c(0, max_color),
+    breaks = c(0, max_color),
+    labels = c("min", "max"),
+    oob = scales::squish,
+    name = "Average gene expression"
+  ) +
+
+  labs(
+    x = NULL,
+    y = NULL
+  ) +
+
+  theme_classic() +
+
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 10,
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      size = 11,
+      color = "black"
+    ),
+    axis.title = element_blank(),
+    axis.line = element_blank(),
+    axis.ticks = element_blank(),
+
+    legend.position = "right",
+    legend.text = element_text(size = 8),
+    legend.key.width = grid::unit(0.25, "cm")
+  ) +
+
+  guides(
+    fill = guide_colorbar(
+      direction = "vertical",
+      title.position = "right",
+      title.theme = element_text(
+        angle = 90,
+        size = 9,
+        hjust = 0.5,
+        vjust = 0.5
+      ),
+      label.position = "right",
+      barheight = grid::unit(0.85, "npc"),
+      barwidth = grid::unit(0.25, "cm"),
+      frame.colour = "black",
+      ticks = FALSE
+    )
+  ) +
+
+  coord_fixed()
+
+# Display heatmap
+marker_heatmap
+
+
+
+
+
+
+# Create UMAP with no labels
+p <- DimPlot(
+  all_samples_merged,
+  group.by = "cluster_celltype",
+  label = FALSE
+) +
+  ggtitle("Labeled Clusters")
+
+
+
+
+# Manually specify label positions
+label_coords <- data.frame(
+  cluster_celltype = c(
+    "Astrocytes",
+    "Endothelial Cells",
+    "Excitatory Neurons",
+    "Infiltrating\nMyeloid Cells",
+    "Microglia",
+    "Oligos",
+    "OPCs",
+    "Inhibitory Neurons"
+  ),
+  
+  x = c(
+    2,   # Astrocytes
+    10.0,  # Endothelial Cells
+     -8.0,   # Excitatory Neurons
+     -5,   # Infiltrating Myeloid Cells
+     -9.5,   # Microglia
+    0,   # Oligodendrocytes
+   12.5,   # OPCs
+     2.5    # Inhibitory Neurons
+  ),
+  
+  y = c(
+    -11.5,  # Astrocytes
+    -8,   # Endothelial Cells
+     7.5,   # Excitatory Neurons
+    -4,   # Infiltrating Myeloid Cells
+    -7.5,   # Microglia
+     1,   # Oligodendrocytes
+     1.5,   # OPCs
+    13.0    # Inhibitory Neurons
+  )
+)
+
+# Add manually positioned labels
+p +
+  geom_text(
+    data = label_coords,
+    aes(
+      x = x,
+      y = y,
+      label = cluster_celltype
+    ),
+    fontface = "bold",
+    size = 3) +
+  coord_cartesian(
+    xlim = c(-13, 16),
+  )
+```
+
+
+
+
+
+
+```{r}
+####Workflow Step 15####
+# PSEUDOBULK
+# Aggregate all counts for each gene for each cell type for each sample
+
+all_samples_merged <- readRDS('/Volumes/PortableSSD/BIOF556 Final Project/Merged_RDS/all_samples_merged_final3.rds')
+
+out_dir <- "/media/farrislab/PortableSSD/BIOF556 Final Project/variance_partition"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+
+# Clean Metadata---------------------------------------------------------------
+all_samples_merged$Disease <- factor(all_samples_merged$Disease)
+all_samples_merged$Sex <- factor(all_samples_merged$Sex)
+all_samples_merged$celltype_for_dreamlet <- all_samples_merged$cluster_celltype
+
+
+# Convert to SingleCellExperiment----------------------------------------------
+sce <- as.SingleCellExperiment(all_samples_merged, assay = "RNA")
+
+# Pseudobulk-------------------------------------------------------------------
+pb <- aggregateToPseudoBulk(
+    sce,
+    assay = "counts",
+    cluster_id = "celltype_for_dreamlet",
+    sample_id = "sample_id",
+    verbose = TRUE
+  )
+
+assay_name <- assayNames(pb)[1]
+counts_mat <- assay(pb, assay_name)
+
+# Prepare sample level metadata------------------------------------------------
+sample_meta <- all_samples_merged@meta.data %>%
+    as.data.frame() %>%
+    group_by(sample_id) %>%
+    summarise(
+      sample_id = first(sample_id),
+      Sex = first(Sex),
+      Disease = first(Disease),
+      RIN = first(RIN),
+      PMI = first(PMI), 
+      n_cells = n(),
+      mean_nFeature_RNA = mean(nFeature_RNA, na.rm = TRUE),
+      mean_percent_mt = mean(percent.mt, na.rm = TRUE),
+      mean_percent_ribo = mean(percent.ribo, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      log10_n_cells = log10(n_cells + 1),
+      log10_mean_nFeature_RNA = log10(mean_nFeature_RNA + 1)
+    )
+
+# Align sample metadata to pseudobulked count matrix
+sample_meta <- as.data.frame(sample_meta)
+common_samples <- intersect(colnames(counts_mat), sample_meta$sample_id)
+
+counts_mat <- counts_mat[, common_samples, drop = FALSE]
+sample_meta <- sample_meta[match(common_samples, sample_meta$sample_id), , drop = FALSE]
+
+rownames(sample_meta) <- sample_meta$sample_id
+
+ if (!identical(colnames(counts_mat), rownames(sample_meta))) {
+    stop("Sample names still do not match after alignment")
+  }
+
+sample_meta$Disease <- factor(sample_meta$Disease)
+sample_meta$Sex <- factor(sample_meta$Sex)
+
+# Save pseudobulk object
+saveRDS(
+  pb,
+  file.path(out_dir, "pseudobulk_all_celltypes.rds")
+)
+
+# Save sample metadata
+write.csv(
+  sample_meta,
+  file.path(out_dir, "sample_meta.csv"),
+  row.names = TRUE
+)
+```
+
+```{r}
+####Workflow Step 16####
+# VARIANCE PARTITIONING
+# Check the amount of variance explained by each potential covariate in the DE model
+
+#DISCLAIMER: I was having a lot of trouble getting this to run properly,
+#so I used AI to help me write the code. I ran out of time to go through
+#and clean this code up, so there are still parts that were written by AI
+
+out_dir <- "/media/farrislab/PortableSSD/BIOF556 Final Project/variance_partition"
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+## Prep metadata --------------------------------------------------------------
+
+# Extract Seurat metadata
+cell_meta <- all_samples_merged@meta.data %>%
+  as.data.frame()
+
+# Check required metadata columns
+required_cols <- c(
+  "sample_id",
+  "cluster_celltype",
+  "nFeature_RNA",
+  "percent.mt",
+  "percent.ribo"
+)
+
+missing_cols <- setdiff(required_cols, colnames(cell_meta))
+
+if (length(missing_cols) > 0) {
+  stop(
+    "Missing required Seurat metadata columns: ",
+    paste(missing_cols, collapse = ", ")
+  )
+}
+
+# Extract sample-level metadata from pseudobulk object
+base_meta <- as.data.frame(colData(pb))
+
+# Sample IDs are stored as row names in colData(pb)
+base_meta$sample_id <- rownames(base_meta)
+
+# Check required sample-level variables
+required_sample_vars <- c(
+  "Disease",
+  "Sex",
+  "PMI",
+  "RIN"
+)
+
+missing_vars <- setdiff(
+  required_sample_vars,
+  colnames(base_meta)
+)
+
+if (length(missing_vars) > 0) {
+  stop(
+    "Missing sample-level metadata: ",
+    paste(missing_vars, collapse = ", ")
+  )
+}
+
+
+## Write helper function ------------------------------------------------------
+
+run_varpart_one_celltype <- function(celltype) {
+
+  message("\n======================================")
+  message("Processing cell type: ", celltype)
+  message("======================================")
+
+  # Create cell-type-specific output directory
+  celltype_outdir <- file.path(out_dir, celltype)
+
+  dir.create(
+    celltype_outdir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+  
+  # Extract pseudobulk counts for this cell type
+  counts_mat <- assay(pb, celltype)
+
+  # Prepare cell-type-specific QC metadata
+  # Calculate QC metrics separately for each sample and cell type
+  qc_meta <- cell_meta %>%
+    filter(cluster_celltype == celltype) %>%
+    group_by(sample_id) %>%
+    summarise(
+      n_cells = n(),
+      mean_nFeature_RNA = mean(nFeature_RNA, na.rm = TRUE),
+      mean_percent_mt = mean(percent.mt, na.rm = TRUE),
+      mean_percent_ribo = mean(percent.ribo, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      log10_n_cells = log10(n_cells + 1),
+      log10_mean_nFeature_RNA = log10(mean_nFeature_RNA + 1)
+    )
+
+  # Combine sample-level metadata with cell-type-specific QC metrics
+  sample_meta <- base_meta %>%
+    left_join(qc_meta, by = "sample_id")
+
+  # Remove samples without any cells of this cell type
+  sample_meta <- sample_meta %>%
+    filter(!is.na(n_cells), n_cells > 0)
+
+  # Align metadata to count matrix
+  sample_meta <- sample_meta[
+    match(colnames(counts_mat), sample_meta$sample_id),
+    ,
+    drop = FALSE
+  ]
+
+  # Remove samples that do not have corresponding metadata
+  valid_samples <- !is.na(sample_meta$sample_id)
+
+  sample_meta <- sample_meta[valid_samples, , drop = FALSE]
+
+  counts_mat <- counts_mat[
+    ,
+    valid_samples,
+    drop = FALSE
+  ]
+
+  # Set sample IDs as row names
+  rownames(sample_meta) <- sample_meta$sample_id
+
+  # Verify alignment
+  if (!identical(colnames(counts_mat), rownames(sample_meta))) {
+    stop("Sample metadata and count matrix are not aligned.")
+  }
+
+  message("Number of samples: ", ncol(counts_mat))
+
+## Determine candidate covariates---------------------------------------------- 
+candidate_vars <- c(
+    "Disease",
+    "Sex",
+    "log10_n_cells",
+    "log10_mean_nFeature_RNA",
+    "mean_percent_mt",
+    "mean_percent_ribo",
+    "PMI",
+    "RIN"
+  )
+
+usable_vars <- candidate_vars[
+    sapply(candidate_vars, function(v) {
+      x <- sample_meta[[v]]
+      if (all(is.na(x))) return(FALSE)
+      
+      #remove variables with no variation
+      length(unique(na.omit(x))) > 1
+    })
+  ]
+
+message(
+    "Usable covariates: ",
+    paste(usable_vars, collapse = ", ")
+  )
+
+if (length(usable_vars) == 0) {
+    warning("No usable covariates for ", celltype)
+    return(NULL)
+  }
+
+# Construct model formula
+  form <- as.formula(
+    paste("~", paste(usable_vars, collapse = " + "))
+  )
+
+message("Model formula: ", paste(deparse(form), collapse = " "))
+
+# Ensure categorical variables are factors
+  sample_meta$Disease <- factor(sample_meta$Disease)
+  sample_meta$Sex <- factor(sample_meta$Sex)
+
+# Create design matrix
+  design <- model.matrix(
+    form,
+    data = sample_meta
+  )
+
+# Check for rank deficiency
+  if (qr(design)$rank < ncol(design)) {
+    warning("Design matrix is rank deficient for ", celltype)
+    return(NULL)
+  }
+
+# Check residual degrees of freedom
+  residual_df <- nrow(design) - qr(design)$rank
+
+  if (residual_df < 2) {
+    warning("Insufficient residual degrees of freedom for ", celltype)
+    return(NULL)
+  }
+
+## Use EdgeR to run a DE model using all covariates above, produce a DE List, and
+## uses the EdgeR "filterByExpr" to calculate a minimim CPM threshold, while
+## accounting for differences in sequencing depth between samples; it also uses
+## the design matrix to determine the minimum number of samples in which a gene
+## should be expressed---------------------------------------------------------
+
+dge <- DGEList(counts = counts_mat)
+
+keep_genes <- filterByExpr(
+    dge,
+    design = design
+  )
+
+message("Genes before filtering: ", nrow(dge))
+message("Genes retained: ", sum(keep_genes))
+message("Genes removed: ", sum(!keep_genes))
+
+if (sum(keep_genes) < 100) {
+    warning("Skipping ", celltype, ": fewer than 100 genes retained")
+    return(NULL)
+  }
+
+dge <- dge[keep_genes, , keep.lib.sizes = FALSE]
+
+#using TMM to correct for differenes in library composition
+dge <- normLibSizes(dge)
+
+
+
+## Calculate variance partitioning---------------------------------------------
+vp_results <- tryCatch({
+
+# transforms raw pseudobulk counts into log2 CPM, estimates mean-var relationship
+# uses the empirical bayes to shrink variance of highly expressed genes
+vobj <- voomWithDreamWeights(
+      dge,
+      form,
+      sample_meta
+    )
+
+# this is the main variance partitioning step; it fits a model for each gene
+# and estimates the proportion of expression variance attributable to each 
+# variable in your formula
+
+vp <- fitExtractVarPartModel(
+      vobj,
+      form,
+      sample_meta
+    )
+
+    vp
+
+  }, error = function(e) {
+    warning("Variance partition failed for ", celltype, ": ",
+            conditionMessage(e))
+    return(NULL)
+  })
+
+# checks whether the variance partitioning actually returned results
+  if (is.null(vp_results)) {
+    return(NULL)
+  }
+
+# save results from the per-cell-type analysis
+vp_by_gene <- as.data.frame(vp_results)
+vp_by_gene$gene <- rownames(vp_by_gene)
+vp_by_gene$celltype <- celltype
+vp_by_gene$model <- paste(deparse(form), collapse = " ")
+
+write.csv(
+    vp_by_gene,
+    file.path(celltype_outdir, paste0(celltype, "_variance_partition_by_gene.csv")),
+    row.names = FALSE
+  )
+
+vp_summary <- vp_by_gene %>%
+    select(-gene, -celltype, -model) %>%
+    summarise(across(everything(), \(x) mean(x, na.rm = TRUE))) %>%
+    pivot_longer(
+      cols = everything(),
+      names_to = "variable",
+      values_to = "mean_fraction_variance"
+    ) %>%
+    mutate(
+      celltype = celltype,
+      model = paste(deparse(form), collapse = " ")
+    ) %>%
+    arrange(desc(mean_fraction_variance))
+
+write.csv(
+    vp_summary,
+    file.path(
+      celltype_outdir,
+      paste0(celltype, "_variance_partition_summary.csv")
+    ),
+    row.names = FALSE
+  )
+
+pdf(
+    file.path(celltype_outdir, paste0(celltype, "_variance_partition_plot.pdf")),
+    width = 9,
+    height = 6
+  )
+  print(plotVarPart(vp_results))
+  dev.off()
+
+message("Finished: ", celltype)
+
+  return(vp_summary)
+
+}
+
+
+# Run variance partitioning on all cell types combined
+# instead of for each cell type -----------------------------------------------
+
+celltypes <- assayNames(pb)
+
+message("\nCell types to analyze:")
+print(celltypes)
+
+all_vp <- lapply(
+  celltypes,
+  run_varpart_one_celltype
+)
+
+# Remove failed analyses
+all_vp <- Filter(Negate(is.null), all_vp)
+
+
+if (length(all_vp) > 0) {
+
+  all_vp <- bind_rows(all_vp)
+
+  # Save combined cell-type summary
+  write.csv(
+    all_vp,
+    file.path(
+      out_dir,
+      "ALL_CELLTYPES_variance_partition_summary.csv"
+    ),
+    row.names = FALSE
+  )
+
+
+# Create summary file of entire workflow
+overall_summary <- all_vp %>%
+    group_by(variable) %>%
+    summarise(
+      mean_fraction_variance = mean(
+        mean_fraction_variance,
+        na.rm = TRUE
+      ),
+      median_fraction_variance = median(
+        mean_fraction_variance,
+        na.rm = TRUE
+      ),
+      max_fraction_variance = max(
+        mean_fraction_variance,
+        na.rm = TRUE
+      ),
+      n_celltypes = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(mean_fraction_variance))
+
+
+# Save overall summary
+  write.csv(
+    overall_summary,
+    file.path(
+      out_dir,
+      "ALL_CELLTYPES_variance_partition_overall_summary.csv"
+    ),
+    row.names = FALSE
+  )
+
+  message("\nAll cell-type analyses completed.")
+
+} else {
+
+  warning("No variance partition results were generated.")
+
+}
+
+message("Variance partitioning workflow complete.")
+  
+  
+  
+  
+```
+
+
+
+```{r}
+####Workflow Step 16####
+# COVARIATE CORRELATION ANALYSIS
+# Check for redundant covariates, check for confounds
+
+#DISCLAIMER: I was having a lot of trouble getting this to run properly,
+#so I used AI to help me write the code. I ran out of time to go through
+#and clean this code up, so there are still parts that were written by AI
+
+
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+project_dir <- "/media/farrislab/PortableSSD/BIOF556 Final Project"
+
+out_dir <- file.path(
+  project_dir,
+  "variance_partition",
+  "covariate_diagnostics"
+)
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Check that objects exist
+stopifnot(exists("all_samples_merged"))
+stopifnot(exists("pb"))
+
+# Extract Seurat metadata
+cell_meta <- all_samples_merged@meta.data %>%
+  as.data.frame()
+
+# Extract pseudobulk sample metadata
+base_meta <- as.data.frame(colData(pb))
+
+base_meta$sample_id <- rownames(base_meta)
+
+
+# ============================================================
+# CHECK REQUIRED METADATA
+# ============================================================
+
+required_cols <- c(
+  "sample_id",
+  "cluster_celltype",
+  "nCount_RNA",
+  "nFeature_RNA",
+  "percent.mt",
+  "percent.ribo"
+)
+
+missing_cols <- setdiff(required_cols, colnames(cell_meta))
+
+if (length(missing_cols) > 0) {
+  stop(
+    "Missing Seurat metadata columns: ",
+    paste(missing_cols, collapse = ", ")
+  )
+}
+
+required_pb_cols <- c(
+  "Disease",
+  "Sex",
+  "PMI",
+  "RIN"
+)
+
+missing_pb_cols <- setdiff(required_pb_cols, colnames(base_meta))
+
+if (length(missing_pb_cols) > 0) {
+  stop(
+    "Missing pseudobulk metadata columns: ",
+    paste(missing_pb_cols, collapse = ", ")
+  )
+}
+
+
+# ============================================================
+# CLEAN SAMPLE-LEVEL METADATA
+# ============================================================
+
+# Convert numeric variables to numeric
+numeric_metadata <- c("PMI", "RIN")
+
+for (v in numeric_metadata) {
+  base_meta[[v]] <- as.numeric(as.character(base_meta[[v]]))
+}
+
+# Convert categorical variables to factors
+categorical_metadata <- c(
+  "Disease",
+  "Sex"
+)
+
+for (v in categorical_metadata) {
+  base_meta[[v]] <- as.factor(base_meta[[v]])
+}
+
+
+# ============================================================
+# FUNCTION: PROCESS ONE CELL TYPE
+# ============================================================
+
+run_covariate_diagnostics <- function(celltype) {
+
+  celltype_outdir <- file.path(out_dir, celltype)
+
+  dir.create(
+    celltype_outdir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  message("\n======================================")
+  message("Processing cell type: ", celltype)
+  message("======================================")
+
+  # ----------------------------------------------------------
+  # EXTRACT CELL-TYPE-SPECIFIC PSEUDOBULK COUNTS
+  # ----------------------------------------------------------
+
+  counts_mat <- assay(pb, celltype)
+
+  sample_ids <- colnames(counts_mat)
+
+
+    # ----------------------------------------------------------
+  # MATCH CELL TYPE NAMES BETWEEN SEURAT AND PSEUDOBULK
+  # ----------------------------------------------------------
+
+  meta_celltype <- celltype
+
+  # ----------------------------------------------------------
+  # EXTRACT CELL-TYPE-SPECIFIC SEURAT METADATA
+  # ----------------------------------------------------------
+
+  cell_meta_ct <- cell_meta %>%
+    dplyr::filter(
+      .data$cluster_celltype == .env$meta_celltype
+    )
+
+  if (nrow(cell_meta_ct) == 0) {
+    stop("No nuclei found for cell type: ", celltype)
+  }
+
+  # ----------------------------------------------------------
+  # SAMPLE-LEVEL QC SUMMARIES
+  # ----------------------------------------------------------
+
+  qc_meta <- cell_meta_ct %>%
+    dplyr::group_by(.data$sample_id) %>%
+    dplyr::summarise(
+      n_cells = dplyr::n(),
+      mean_nCount_RNA = mean(.data$nCount_RNA, na.rm = TRUE),
+      mean_nFeature_RNA = mean(.data$nFeature_RNA, na.rm = TRUE),
+      mean_percent_mt = mean(.data$percent.mt, na.rm = TRUE),
+      mean_percent_ribo = mean(.data$percent.ribo, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+    # ----------------------------------------------------------
+  # COMBINE QC WITH SAMPLE-LEVEL METADATA
+  # ----------------------------------------------------------
+
+  # Confirm sample IDs are character vectors
+  base_meta$sample_id <- trimws(as.character(base_meta$sample_id))
+  qc_meta$sample_id <- trimws(as.character(qc_meta$sample_id))
+  sample_ids <- trimws(as.character(sample_ids))
+
+  # Match QC summaries to pseudobulk sample order
+  qc_index <- match(sample_ids, qc_meta$sample_id)
+
+  # Report samples without matching QC data
+  if (anyNA(qc_index)) {
+    missing_samples <- sample_ids[is.na(qc_index)]
+
+    stop(
+      "Missing QC data for ",
+      celltype,
+      ": ",
+      paste(missing_samples, collapse = ", ")
+    )
+  }
+
+  # Match sample-level metadata to pseudobulk sample order
+  meta_index <- match(sample_ids, base_meta$sample_id)
+
+  if (anyNA(meta_index)) {
+    stop("Missing sample metadata for ", celltype)
+  }
+
+  # Construct sample metadata in the correct order
+  sample_meta <- base_meta[meta_index, , drop = FALSE]
+
+  # Add cell-type-specific QC summaries
+  qc_columns <- c(
+    "n_cells",
+    "mean_nCount_RNA",
+    "mean_nFeature_RNA",
+    "mean_percent_mt",
+    "mean_percent_ribo"
+  )
+
+  sample_meta[, qc_columns] <- qc_meta[
+    qc_index,
+    qc_columns,
+    drop = FALSE
+  ]
+
+  # Add log-transformed QC variables
+  sample_meta <- sample_meta %>%
+    dplyr::mutate(
+      log10_n_cells = log10(n_cells + 1),
+      log10_mean_nCount_RNA = log10(mean_nCount_RNA),
+      log10_mean_nFeature_RNA = log10(mean_nFeature_RNA),
+      celltype = .env$celltype
+    )
+
+  rownames(sample_meta) <- sample_meta$sample_id
+
+  # ----------------------------------------------------------
+  # VERIFY QC VALUES
+  # ----------------------------------------------------------
+
+  cat("\nQC missing-value check for:", celltype, "\n")
+
+  print(
+    colSums(
+      is.na(sample_meta[, qc_columns, drop = FALSE])
+    )
+  )
+
+  if (anyNA(sample_meta[, qc_columns, drop = FALSE])) {
+    stop("Missing QC values detected for ", celltype)
+  }
+
+  cat("Number of samples:", nrow(sample_meta), "\n")
+
+
+  # ----------------------------------------------------------
+  # SAVE SAMPLE-LEVEL METADATA
+  # ----------------------------------------------------------
+
+  write.csv(
+    sample_meta,
+    file.path(
+      celltype_outdir,
+      paste0(celltype, "_sample_level_covariates.csv")
+    ),
+    row.names = FALSE
+  )
+
+
+  # ==========================================================
+  # NUMERIC COVARIATE CORRELATIONS
+  # ==========================================================
+
+  numeric_candidates <- c(
+    "PMI",
+    "RIN",
+    "n_cells",
+    "mean_nCount_RNA",
+    "mean_nFeature_RNA",
+    "mean_percent_mt",
+    "mean_percent_ribo",
+    "log10_n_cells",
+    "log10_mean_nCount_RNA",
+    "log10_mean_nFeature_RNA"
+  )
+
+  numeric_candidates <- intersect(
+    numeric_candidates,
+    colnames(sample_meta)
+  )
+
+  numeric_covars <- sample_meta %>%
+    select(all_of(numeric_candidates)) %>%
+    select(where(is.numeric))
+
+  # Remove variables with no variation
+  variable_numeric <- sapply(
+    numeric_covars,
+    function(x) {
+      length(unique(na.omit(x))) > 1
+    }
+  )
+
+  numeric_covars <- numeric_covars[
+    ,
+    variable_numeric,
+    drop = FALSE
+  ]
+
+  if (ncol(numeric_covars) >= 2) {
+
+    cor_mat <- cor(
+      numeric_covars,
+      use = "pairwise.complete.obs",
+      method = "spearman"
+    )
+
+    write.csv(
+      cor_mat,
+      file.path(
+        celltype_outdir,
+        paste0(celltype, "_numeric_covariate_correlations.csv")
+      )
+    )
+
+    # Long-format correlations
+   cor_long <- as.data.frame(as.table(cor_mat))
+
+colnames(cor_long) <- c(
+  "var1",
+  "var2",
+  "correlation"
+)
+
+cor_long <- cor_long %>%
+  filter(var1 != var2) %>%
+  mutate(abs_correlation = abs(correlation)) %>%
+  arrange(desc(abs_correlation))
+
+    write.csv(
+      cor_long,
+      file.path(
+        celltype_outdir,
+        paste0(celltype, "_numeric_covariate_correlations_long.csv")
+      ),
+      row.names = FALSE
+    )
+
+  } else {
+
+    warning(
+      "Not enough variable numeric covariates for correlations: ",
+      celltype
+    )
+
+  }
+
+
+  # ==========================================================
+  # BALANCE TABLES
+  # ==========================================================
+
+  balance_file <- file.path(
+    celltype_outdir,
+    paste0(celltype, "_balance_tables.txt")
+  )
+
+  balance_lines <- c(
+    paste("Cell type:", celltype),
+    paste("Number of samples:", nrow(sample_meta)),
+    ""
+  )
+
+  # Disease x Sex
+  balance_lines <- c(
+    balance_lines,
+    "======================================",
+    "Disease x Sex",
+    "======================================",
+    capture.output(
+      print(
+        table(
+          sample_meta$Disease,
+          sample_meta$Sex,
+          useNA = "ifany"
+        )
+      )
+    ),
+    ""
+  )
+
+  writeLines(balance_lines, balance_file)
+
+
+  # ==========================================================
+  # SAMPLE COUNT SUMMARY
+  # ==========================================================
+# ==========================================================
+# SAMPLE COUNT SUMMARY
+# ==========================================================
+
+sample_count_summary <- sample_meta %>%
+  summarise(
+    celltype = .env$celltype,
+    n_samples = n(),
+    min_cells_per_sample = min(n_cells, na.rm = TRUE),
+    median_cells_per_sample = median(n_cells, na.rm = TRUE),
+    mean_cells_per_sample = mean(n_cells, na.rm = TRUE),
+    max_cells_per_sample = max(n_cells, na.rm = TRUE)
+  )
+
+write.csv(
+  sample_count_summary,
+  file.path(
+    celltype_outdir,
+    paste0(celltype, "_sample_count_summary.csv")
+  ),
+  row.names = FALSE
+)
+  return(sample_meta)
+}
+# ============================================================
+# RUN ALL CELL TYPES
+# ============================================================
+
+celltypes <- assayNames(pb)
+
+all_sample_meta <- lapply(
+  celltypes,
+  run_covariate_diagnostics
+)
+
+names(all_sample_meta) <- celltypes
+
+all_sample_meta <- Filter(
+  Negate(is.null),
+  all_sample_meta
+)
+
+
+# ============================================================
+# COMBINE RESULTS ACROSS CELL TYPES
+# ============================================================
+
+if (length(all_sample_meta) > 0) {
+
+  all_sample_meta_combined <- bind_rows(all_sample_meta)
+
+  write.csv(
+    all_sample_meta_combined,
+    file.path(
+      out_dir,
+      "ALL_CELLTYPES_sample_level_covariates.csv"
+    ),
+    row.names = FALSE
+  )
+
+
+  # ----------------------------------------------------------
+  # OVERALL NUMERIC CORRELATIONS
+  # ----------------------------------------------------------
+
+  numeric_candidates <- c(
+    "PMI",
+    "RIN",
+    "n_cells",
+    "mean_nCount_RNA",
+    "mean_nFeature_RNA",
+    "mean_percent_mt",
+    "mean_percent_ribo",
+    "log10_n_cells",
+    "log10_mean_nCount_RNA",
+    "log10_mean_nFeature_RNA"
+  )
+
+  numeric_candidates <- intersect(
+    numeric_candidates,
+    colnames(all_sample_meta_combined)
+  )
+
+  overall_numeric <- all_sample_meta_combined %>%
+    select(all_of(numeric_candidates)) %>%
+    select(where(is.numeric))
+
+  variable_numeric <- sapply(
+    overall_numeric,
+    function(x) {
+      length(unique(na.omit(x))) > 1
+    }
+  )
+
+  overall_numeric <- overall_numeric[
+    ,
+    variable_numeric,
+    drop = FALSE
+  ]
+
+  if (ncol(overall_numeric) >= 2) {
+
+    overall_cor <- cor(
+      overall_numeric,
+      use = "pairwise.complete.obs",
+      method = "spearman"
+    )
+
+    write.csv(
+      overall_cor,
+      file.path(
+        out_dir,
+        "ALL_CELLTYPES_numeric_covariate_correlations.csv"
+      )
+    )
+
+  }
+
+
+  # ----------------------------------------------------------
+  # SUMMARY OF SAMPLE COUNTS
+  # ----------------------------------------------------------
+
+  sample_count_summary <- all_sample_meta_combined %>%
+    group_by(celltype) %>%
+    summarise(
+
+      n_samples = n(),
+
+      min_cells_per_sample = min(n_cells, na.rm = TRUE),
+
+      median_cells_per_sample = median(n_cells, na.rm = TRUE),
+
+      mean_cells_per_sample = mean(n_cells, na.rm = TRUE),
+
+      max_cells_per_sample = max(n_cells, na.rm = TRUE),
+
+      .groups = "drop"
+
+    ) %>%
+    arrange(celltype)
+
+  write.csv(
+    sample_count_summary,
+    file.path(
+      out_dir,
+      "ALL_CELLTYPES_sample_count_summary.csv"
+    ),
+    row.names = FALSE
+  )
+
+}
+
+message("\n======================================")
+message("All covariate diagnostics completed.")
+message("Output directory: ", out_dir)
+message("======================================")
+```
+
+
+
+```{r}
+####Workflow Step 17####
+# DIFFERENTIAL EXPRESSION ANALYSIS
+# Dreamlet
+# Model = ~Disease + Sex + mean_percent_ribo
+
+#DISCLAIMER: I was having a lot of trouble getting this to run properly,
+#so I used AI to help me write the code. I ran out of time to go through
+#and clean this code up, so there are still parts that were written by AI
+
+
+project_dir <- "/media/farrislab/PortableSSD/BIOF556 Final Project"
+
+out_dir <- file.path(
+  project_dir,
+  "variance_partition",
+  "dreamlet_Disease_Sex_percentRibo"
+)
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+
+
+stopifnot(exists("all_samples_merged"))
+stopifnot(exists("pb"))
+
+
+## Extract metadata------------------------------------------------------------
+message("\n==============================")
+message("Preparing Seurat metadata")
+message("==============================")
+
+cell_meta <- as.data.frame(
+  all_samples_merged@meta.data
+)
+
+required_cell_cols <- c(
+  "cluster_celltype",
+  "sample_id",
+  "Sex",
+  "Disease",
+  "nCount_RNA",
+  "nFeature_RNA",
+  "percent.mt",
+  "percent.ribo"
+)
+
+missing_cell_cols <- setdiff(
+  required_cell_cols,
+  colnames(cell_meta)
+)
+
+if (length(missing_cell_cols) > 0) {
+  stop(
+    paste0(
+      "\nMissing Seurat metadata columns:\n",
+      paste(missing_cell_cols, collapse = ", ")
+    )
+  )
+}
+
+
+# Sample IDs must be character
+cell_meta$sample_id <- as.character(
+  cell_meta$sample_id
+)
+
+# Disease
+cell_meta$Disease <- factor(
+  cell_meta$Disease,
+  levels = c("Control", "AUD")
+)
+
+# Sex
+cell_meta$Sex <- factor(
+  cell_meta$Sex
+)
+
+# Remove unwanted sample-level metadata 
+drop_cols <- c(
+  "Race",
+  "Repository",
+  "Hemishphere"
+)
+
+cell_meta <- cell_meta[
+  ,
+  !colnames(cell_meta) %in% drop_cols,
+  drop = FALSE
+]
+
+sample_meta <- cell_meta %>%
+  dplyr::distinct(
+    sample_id,
+    .keep_all = TRUE
+  )
+
+message(
+  "\nNumber of biological samples: ",
+  nrow(sample_meta)
+)
+
+message("\nDisease distribution:")
+print(table(sample_meta$Disease, useNA = "ifany"))
+
+message("\nSex distribution:")
+print(table(sample_meta$Sex, useNA = "ifany"))
+
+
+# ============================================================
+# CHECK REQUIRED SAMPLE-LEVEL VARIABLES
+# ============================================================
+
+required_sample_cols <- c(
+  "sample_id",
+  "Disease",
+  "Sex",
+  "PMI",
+  "RIN"
+)
+
+missing_sample_cols <- setdiff(
+  required_sample_cols,
+  colnames(sample_meta)
+)
+
+if (length(missing_sample_cols) > 0) {
+  stop(
+    paste0(
+      "\nMissing required sample-level metadata:\n",
+      paste(missing_sample_cols, collapse = ", ")
+    )
+  )
+}
+
+
+
+## Double check the pseudobulk object -----------------------------------------
+message("\n==============================")
+message("Checking pseudobulk object")
+message("==============================")
+
+message(
+  "Genes: ",
+  nrow(pb)
+)
+
+message(
+  "Pseudobulk samples: ",
+  ncol(pb)
+)
+
+celltypes <- assayNames(pb)
+
+message("\nCell types in pseudobulk:")
+print(celltypes)
+
+
+## Check sample IDs -----------------------------------------------------------
+pb_samples <- colnames(
+  assay(pb, celltypes[1])
+)
+
+pb_samples <- as.character(
+  pb_samples
+)
+
+sample_meta$sample_id <- as.character(
+  sample_meta$sample_id
+)
+
+if (!all(pb_samples %in% sample_meta$sample_id)) {
+
+  missing_samples <- setdiff(
+    pb_samples,
+    sample_meta$sample_id
+  )
+
+  stop(
+    paste0(
+      "\nThe following pseudobulk samples are missing ",
+      "from Seurat metadata:\n",
+      paste(missing_samples, collapse = ", ")
+    )
+  )
+}
+
+
+
+## Write helper function for percent ribo
+make_celltype_metadata <- function(celltype) {
+
+  message("\n--------------------------------------")
+  message("Preparing metadata for: ", celltype)
+  message("--------------------------------------")
+
+  # ----------------------------------------------------------
+  # Extract nuclei belonging to this cell type
+  # ----------------------------------------------------------
+
+  cell_meta_ct <- cell_meta %>%
+    dplyr::filter(
+      .data$cluster_celltype == .env$celltype
+    )
+
+  if (nrow(cell_meta_ct) == 0) {
+    stop(
+      "No nuclei found for cell type: ",
+      celltype
+    )
+  }
+
+  # ----------------------------------------------------------
+  # Calculate sample-level QC variables
+  # ----------------------------------------------------------
+
+  qc_meta <- cell_meta_ct %>%
+    dplyr::group_by(
+      .data$sample_id
+    ) %>%
+    dplyr::summarise(
+      
+      n_cells = dplyr::n(),
+
+      mean_nCount_RNA =
+        mean(
+          .data$nCount_RNA,
+          na.rm = TRUE
+        ),
+
+      mean_nFeature_RNA =
+        mean(
+          .data$nFeature_RNA,
+          na.rm = TRUE
+        ),
+
+      mean_percent_mt =
+        mean(
+          .data$percent.mt,
+          na.rm = TRUE
+        ),
+
+      mean_percent_ribo =
+        mean(
+          .data$percent.ribo,
+          na.rm = TRUE
+        ),
+
+      .groups = "drop"
+    )
+
+  # ----------------------------------------------------------
+  # Match to pseudobulk sample order
+  # ----------------------------------------------------------
+
+  sample_ids <- colnames(
+    assay(pb, celltype)
+  )
+
+  qc_index <- match(
+    sample_ids,
+    qc_meta$sample_id
+  )
+
+  if (anyNA(qc_index)) {
+
+    missing_samples <- sample_ids[
+      is.na(qc_index)
+    ]
+
+    stop(
+      paste0(
+        "\nMissing QC data for ",
+        celltype,
+        ":\n",
+        paste(
+          missing_samples,
+          collapse = ", "
+        )
+      )
+    )
+  }
+
+  meta_index <- match(
+    sample_ids,
+    sample_meta$sample_id
+  )
+
+  if (anyNA(meta_index)) {
+
+    missing_samples <- sample_ids[
+      is.na(meta_index)
+    ]
+
+    stop(
+      paste0(
+        "\nMissing sample metadata for ",
+        celltype,
+        ":\n",
+        paste(
+          missing_samples,
+          collapse = ", "
+        )
+      )
+    )
+  }
+
+  # ----------------------------------------------------------
+  # Build final sample metadata
+  # ----------------------------------------------------------
+
+  ct_meta <- sample_meta[
+    meta_index,
+    ,
+    drop = FALSE
+  ]
+
+  qc_columns <- c(
+    "n_cells",
+    "mean_nCount_RNA",
+    "mean_nFeature_RNA",
+    "mean_percent_mt",
+    "mean_percent_ribo"
+  )
+
+  ct_meta[
+    ,
+    qc_columns
+  ] <- qc_meta[
+    qc_index,
+    qc_columns,
+    drop = FALSE
+  ]
+
+  # ----------------------------------------------------------
+  # Add log-transformed variables
+  # ----------------------------------------------------------
+
+  ct_meta <- ct_meta %>%
+    dplyr::mutate(
+
+      log10_n_cells =
+        log10(
+          n_cells + 1
+        ),
+
+      log10_mean_nCount_RNA =
+        log10(
+          mean_nCount_RNA
+        ),
+
+      log10_mean_nFeature_RNA =
+        log10(
+          mean_nFeature_RNA
+        ),
+
+      celltype =
+        .env$celltype
+
+    )
+
+  rownames(ct_meta) <- ct_meta$sample_id
+
+  # ----------------------------------------------------------
+  # Verify
+  # ----------------------------------------------------------
+
+  if (anyNA(
+    ct_meta[
+      ,
+      qc_columns,
+      drop = FALSE
+    ]
+  )) {
+
+    stop(
+      "Missing QC values detected for ",
+      celltype
+    )
+  }
+
+  message(
+    "Samples: ",
+    nrow(ct_meta)
+  )
+
+  message(
+    "Nuclei: ",
+    sum(ct_meta$n_cells)
+  )
+
+  return(ct_meta)
+}
+
+
+
+## Put cell-type metadata in
+message("\n==============================")
+message("Creating cell-type metadata")
+message("==============================")
+
+all_sample_meta <- lapply(
+  celltypes,
+  make_celltype_metadata
+)
+
+names(all_sample_meta) <- celltypes
+
+
+all_sample_meta_combined <- bind_rows(
+  all_sample_meta
+)
+
+write.csv(
+  all_sample_meta_combined,
+  file.path(
+    out_dir,
+    "ALL_CELLTYPES_sample_level_metadata.csv"
+  ),
+  row.names = FALSE
+)
+
+
+message("\n==============================")
+message("Preparing pseudobulk metadata")
+message("==============================")
+
+
+# Disease and Sex are sample-level variables and are identical
+# across cell types.
+
+pb_sample_meta <- sample_meta[
+  match(
+    pb_samples,
+    sample_meta$sample_id
+  ),
+  ,
+  drop = FALSE
+]
+
+rownames(pb_sample_meta) <-
+  pb_sample_meta$sample_id
+
+
+if (anyNA(pb_sample_meta$Disease)) {
+  stop("Missing Disease values in pseudobulk metadata.")
+}
+
+if (anyNA(pb_sample_meta$Sex)) {
+  stop("Missing Sex values in pseudobulk metadata.")
+}
+
+if (anyNA(pb_sample_meta$PMI)) {
+  warning("Some samples have missing PMI.")
+}
+
+if (anyNA(pb_sample_meta$RIN)) {
+  warning("Some samples have missing RIN.")
+}
+
+
+colData(pb)$sample_id <-
+  pb_sample_meta$sample_id
+
+colData(pb)$Disease <-
+  factor(
+    pb_sample_meta$Disease,
+    levels = c(
+      "Control",
+      "AUD"
+    )
+  )
+
+colData(pb)$Sex <-
+  factor(
+    pb_sample_meta$Sex
+  )
+
+colData(pb)$PMI <-
+  as.numeric(
+    pb_sample_meta$PMI
+  )
+
+colData(pb)$RIN <-
+  as.numeric(
+    pb_sample_meta$RIN
+  )
+
+
+## Specify model
+meta <- as.data.frame(
+  colData(pb)
+)
+
+message("\n==============================")
+message("MODEL INFORMATION")
+message("==============================")
+
+message("\nDisease:")
+print(
+  table(
+    meta$Disease,
+    useNA = "ifany"
+  )
+)
+
+message("\nSex:")
+print(
+  table(
+    meta$Sex,
+    useNA = "ifany"
+  )
+)
+
+
+form <- ~ Disease + Sex + mean_percent_ribo
+
+
+message(
+  "\nModel: ",
+  paste(
+    deparse(form),
+    collapse = " "
+  )
+)
+
+
+model_vars <- c(
+  "Disease",
+  "Sex"
+)
+
+missing_model_vars <- setdiff(
+  model_vars,
+  colnames(meta)
+)
+
+if (length(missing_model_vars) > 0) {
+
+  stop(
+    paste0(
+      "\nMissing model variables:\n",
+      paste(
+        missing_model_vars,
+        collapse = ", "
+      )
+    )
+  )
+}
+
+
+## Double check disease and sex variables
+
+if (
+  length(
+    unique(
+      na.omit(
+        meta$Disease
+      )
+    )
+  ) < 2
+) {
+
+  stop(
+    "Disease has fewer than two levels."
+  )
+}
+
+if (
+  length(
+    unique(
+      na.omit(
+        meta$Sex
+      )
+    )
+  ) < 2
+) {
+
+  stop(
+    "Sex has fewer than two levels."
+  )
+}
+
+
+# ============================================================
+# IMPORTANT:
+# percent.ribo is CELL-TYPE-SPECIFIC
+#
+# Therefore dreamlet needs a separate covariate value
+# for each celltype/sample pseudobulk assay.
+#
+# The variable is stored as:
+# mean_percent_ribo
+# ============================================================
+
+message(
+  "\nMean percent.ribo will be calculated separately ",
+  "for each cell type and sample."
+)
+
+
+## Run Dreamlet one cell type at a time
+
+message("\n==============================")
+message("Running cell-type-specific dreamlet models")
+message("==============================")
+
+dreamlet_results <- list()
+
+for (celltype in celltypes) {
+
+  message("\n======================================")
+  message("Running dreamlet for: ", celltype)
+  message("======================================")
+
+  # ----------------------------------------------------------
+  # 1. Retrieve cell-type-specific sample metadata
+  # ----------------------------------------------------------
+
+  ct_meta <- all_sample_meta[[celltype]]
+
+  model_data <- ct_meta %>%
+    dplyr::select(
+      sample_id,
+      Disease,
+      Sex,
+      mean_percent_ribo
+    )
+
+  # ----------------------------------------------------------
+  # 2. Retrieve this cell type's pseudobulk sample IDs
+  # ----------------------------------------------------------
+
+  assay_samples <- colnames(
+    assay(pb, celltype)
+  )
+
+  # Match metadata to pseudobulk sample order
+  model_index <- match(
+    assay_samples,
+    model_data$sample_id
+  )
+
+  if (anyNA(model_index)) {
+    stop(
+      "Missing sample metadata for ",
+      celltype,
+      ": ",
+      paste(
+        assay_samples[is.na(model_index)],
+        collapse = ", "
+      )
+    )
+  }
+
+  model_data <- model_data[
+    model_index,
+    ,
+    drop = FALSE
+  ]
+
+  # Verify sample alignment
+  if (!identical(
+    as.character(model_data$sample_id),
+    assay_samples
+  )) {
+    stop(
+      "Sample metadata alignment failed for ",
+      celltype
+    )
+  }
+
+  # ----------------------------------------------------------
+  # 3. Check model variables
+  # ----------------------------------------------------------
+
+  complete_model <- complete.cases(
+    model_data[
+      ,
+      c(
+        "Disease",
+        "Sex",
+        "mean_percent_ribo"
+      ),
+      drop = FALSE
+    ]
+  )
+
+  if (sum(complete_model) < 2) {
+    stop(
+      "Fewer than two complete samples for ",
+      celltype
+    )
+  }
+
+  model_data_complete <- model_data[
+    complete_model,
+    ,
+    drop = FALSE
+  ]
+
+  # ----------------------------------------------------------
+  # 4. Subset samples while preserving pseudobulk structure
+  # ----------------------------------------------------------
+
+  pb_ct <- pb[
+    ,
+    model_data_complete$sample_id
+  ]
+
+  # ----------------------------------------------------------
+  # 5. Attach the correct sample-level covariates
+  # ----------------------------------------------------------
+
+  colData(pb_ct)$sample_id <-
+    model_data_complete$sample_id
+
+  colData(pb_ct)$Disease <-
+    factor(
+      as.character(model_data_complete$Disease),
+      levels = c("Control", "AUD")
+    )
+
+  colData(pb_ct)$Sex <-
+    factor(
+      model_data_complete$Sex
+    )
+
+  # IMPORTANT:
+  # This is the mean percent.ribo for THIS cell type
+  # across the corresponding biological samples.
+  colData(pb_ct)$mean_percent_ribo <-
+    as.numeric(
+      model_data_complete$mean_percent_ribo
+    )
+
+  # ----------------------------------------------------------
+  # 6. Verify the cell-type-specific ribosomal covariate
+  # ----------------------------------------------------------
+
+  message(
+    "Samples included: ",
+    ncol(pb_ct)
+  )
+
+  message(
+    "Mean percent.ribo range: ",
+    paste(
+      round(
+        range(colData(pb_ct)$mean_percent_ribo),
+        3
+      ),
+      collapse = " - "
+    )
+  )
+
+  # ----------------------------------------------------------
+  # 7. Model
+  # ----------------------------------------------------------
+
+  ct_form <-
+    ~ Disease + Sex + mean_percent_ribo
+
+  message(
+    "Model: ",
+    paste(
+      deparse(ct_form),
+      collapse = " "
+    )
+  )
+
+  # ----------------------------------------------------------
+  # 8. Check design matrix
+  # ----------------------------------------------------------
+
+  design <- model.matrix(
+    ct_form,
+    data = as.data.frame(colData(pb_ct))
+  )
+
+  message(
+    "Design matrix: ",
+    nrow(design),
+    " samples x ",
+    ncol(design),
+    " coefficients"
+  )
+
+  if (qr(design)$rank < ncol(design)) {
+    stop(
+      "Model matrix is not full rank for ",
+      celltype
+    )
+  }
+
+  # ----------------------------------------------------------
+  # 9. Process ONLY the current cell-type assay
+  # ----------------------------------------------------------
+
+  message(
+    "\nProcessing assay: ",
+    celltype
+  )
+
+  res.proc <- processAssays(
+    pb_ct,
+    ct_form,
+    assays = celltype
+  )
+
+  # ----------------------------------------------------------
+  # 10. Fit ONLY the current cell-type assay
+  # ----------------------------------------------------------
+
+  message(
+    "\nFitting dreamlet model: ",
+    celltype
+  )
+
+  res.dl <- dreamlet(
+    res.proc,
+    ct_form,
+    assays = celltype
+  )
+
+  # ----------------------------------------------------------
+  # 11. Check Disease coefficient
+  # ----------------------------------------------------------
+
+  coef_names <- coefNames(res.dl)
+
+  message("\nAvailable coefficients:")
+  print(coef_names)
+
+  disease_coefs <- coef_names[
+    grepl(
+      "^Disease",
+      coef_names
+    )
+  ]
+
+  if (length(disease_coefs) == 0) {
+    stop(
+      paste0(
+        "\nNo Disease coefficient found for ",
+        celltype,
+        ".\nAvailable coefficients:\n",
+        paste(
+          coef_names,
+          collapse = ", "
+        )
+      )
+    )
+  }
+
+  disease_coef <- disease_coefs[1]
+
+  message(
+    "\nDisease coefficient: ",
+    disease_coef
+  )
+
+  # ----------------------------------------------------------
+  # 12. Extract Disease differential expression results
+  # ----------------------------------------------------------
+
+  tt <- topTable(
+    res.dl,
+    coef = disease_coef,
+    number = Inf
+  )
+
+  tt <- as.data.frame(tt)
+
+  tt$disease_coefficient <- disease_coef
+
+  tt$celltype <- celltype
+
+  tt$contrast <-
+    "Disease_adjusted_for_Sex_percent_ribo"
+
+  tt$model <-
+    paste(
+      deparse(ct_form),
+      collapse = " "
+    )
+
+  # ----------------------------------------------------------
+  # 13. Store results
+  # ----------------------------------------------------------
+
+  dreamlet_results[[celltype]] <- tt
+
+  message(
+    "\nCompleted: ",
+    celltype,
+    "\nGenes tested: ",
+    nrow(tt)
+  )
+}
+
+
+## combine the results into one csv
+
+message("\n==============================")
+message("Combining dreamlet results")
+message("==============================")
+
+results <- bind_rows(
+  dreamlet_results
+)
+
+## save the csv
+
+write.csv(
+  results,
+  file.path(
+    out_dir,
+    "ALL_CELLTYPES_Disease_adjusted_for_Sex_percent_ribo_dreamlet.csv"
+  ),
+  row.names = FALSE
+)
+
+message(
+  "\nResults saved. Cell types analyzed: ",
+  length(dreamlet_results)
+)
+
+## save metadata
+
+write.csv(
+  all_sample_meta_combined,
+  file.path(
+    out_dir,
+    "ALL_CELLTYPES_sample_level_metadata.csv"
+  ),
+  row.names = FALSE
+)
+
+
+## save model info
+
+model_info <- data.frame(
+
+  model =
+    "~ Disease + Sex + mean_percent_ribo",
+
+  contrast =
+    "Disease_adjusted_for_Sex_percent_ribo",
+
+  n_samples =
+    nrow(sample_meta),
+
+  n_celltypes =
+    length(celltypes),
+
+  disease_levels =
+    paste(
+      levels(
+        meta$Disease
+      ),
+      collapse = ", "
+    ),
+
+  sex_levels =
+    paste(
+      levels(
+        meta$Sex
+      ),
+      collapse = ", "
+    )
+
+)
+
+write.csv(
+  model_info,
+  file.path(
+    out_dir,
+    "model_information.csv"
+  ),
+  row.names = FALSE
+)
+
+
+## plot p-value distributions--------------------------------------------------
+
+p_plot <- ggplot(
+  results,
+  aes(
+    x = P.Value
+  )
+) +
+  geom_histogram(
+    bins = 50
+  ) +
+  facet_wrap(
+    ~ celltype,
+    scales = "free_y"
+  ) +
+  theme_classic() +
+  labs(
+    title =
+      "P-value distributions by cell type",
+    x =
+      "P-value",
+    y =
+      "Number of genes"
+  )
+
+ggsave(
+  file.path(
+    out_dir,
+    "Disease_dreamlet_pvalue_distributions.pdf"
+  ),
+  p_plot,
+  width = 12,
+  height = 8
+)
+
+
+## plot log2FC distributions--------------------------------------------------
+
+lfc_plot <- ggplot(
+  results,
+  aes(
+    x = logFC
+  )
+) +
+  geom_histogram(
+    bins = 50
+  ) +
+  facet_wrap(
+    ~ celltype,
+    scales = "free_y"
+  ) +
+  theme_classic() +
+  labs(
+    title =
+      "AUD vs CONTROL effect sizes by cell type",
+    x =
+      "log2 Fold Change",
+    y =
+      "Number of genes"
+  )
+
+ggsave(
+  file.path(
+    out_dir,
+    "Disease_dreamlet_logFC_distributions.pdf"
+  ),
+  lfc_plot,
+  width = 12,
+  height = 8
+)
+
+```
+
+
+```{r}
+
+####Workflow Step 18####
+## VISUALIZE DIFFERENTIAL EXPRESSION
+## I will start with a simple volcano plot and ORA for microglia
+
+input_file <- file.path(
+  "/Volumes/PortableSSD/BIOF556 Final Project/variance_partition/dreamlet_Disease_Sex_percentRibo",
+  "ALL_CELLTYPES_Disease_adjusted_for_Sex_percent_ribo_dreamlet.xlsx"
+)
+
+output_dir <- "/Volumes/PortableSSD/BIOF556 Final Project/Microglia_DEG_Analysis"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+
+#specify column names from spreadsheet
+gene_col <- "ID"
+celltype_col <- "assay"
+logfc_col <- "logFC"
+pvalue_col <- "P.Value"
+
+
+microglia_label <- "Microglia"
+
+# Differential expression thresholds
+p_cutoff <- 0.05
+logfc_cutoff <- 0.25
+
+# EnrichR settings
+go_database <- "GO_Biological_Process_2026"
+top_n <- 15
+
+# Read Dreamlet results--------------------------------------------------------
+dreamlet_df <- read_excel(input_file)
+
+cat("Spreadsheet columns:\n")
+print(colnames(dreamlet_df))
+
+required_cols <- c(
+  gene_col,
+  celltype_col,
+  logfc_col,
+  pvalue_col
+)
+
+missing_cols <- setdiff(
+  required_cols,
+  colnames(dreamlet_df)
+)
+
+if (length(missing_cols) > 0) {
+  stop(
+    "Missing columns: ",
+    paste(missing_cols, collapse = ", ")
+  )
+}
+
+# Filter microglia and standardize column names
+microglia_df <- dreamlet_df %>%
+  filter(.data[[celltype_col]] == microglia_label) %>%
+  transmute(
+    Gene = as.character(.data[[gene_col]]),
+    log2FC = as.numeric(.data[[logfc_col]]),
+    pvalue = as.numeric(.data[[pvalue_col]])
+  ) %>%
+  filter(
+    !is.na(Gene),
+    Gene != "",
+    !is.na(log2FC),
+    !is.na(pvalue),
+    pvalue >= 0,
+    pvalue <= 1
+  )
+
+if (nrow(microglia_df) == 0) {
+  stop("No microglia results found. Check celltype label.")
+}
+
+## Determine DEGs--------------------------------------------------------------
+microglia_df <- microglia_df %>%
+  mutate(
+    Regulation = case_when(
+      pvalue < p_cutoff &
+        log2FC > logfc_cutoff ~ "Upregulated",
+
+      pvalue < p_cutoff &
+        log2FC < -logfc_cutoff ~ "Downregulated",
+
+      TRUE ~ "Not Significant"
+    ),
+
+    negLog10P = -log10(pmax(pvalue, .Machine$double.xmin))
+  )
+
+# Count genes
+print(table(microglia_df$Regulation))
+
+# Extract DEG lists
+up_genes <- microglia_df %>%
+  filter(Regulation == "Upregulated") %>%
+  pull(Gene) %>%
+  unique()
+
+down_genes <- microglia_df %>%
+  filter(Regulation == "Downregulated") %>%
+  pull(Gene) %>%
+  unique()
+
+cat("\nUpregulated genes:", length(up_genes))
+cat("\nDownregulated genes:", length(down_genes), "\n")
+
+# Export DEG results
+write_xlsx(
+  list(
+    All_Microglia = microglia_df,
+    Upregulated = microglia_df %>%
+      filter(Regulation == "Upregulated"),
+    Downregulated = microglia_df %>%
+      filter(Regulation == "Downregulated")
+  ),
+  file.path(output_dir, "Microglia_DEG_Results.xlsx")
+)
+
+
+## Make volcano plot ----------------------------------------------------------
+microglia_df$Regulation <- factor(
+  microglia_df$Regulation,
+  levels = c(
+    "Downregulated",
+    "Not Significant",
+    "Upregulated"
+  )
+)
+
+# Select top 20 significant genes by absolute log2FC
+top_genes <- microglia_df %>%
+  filter(
+    pvalue < p_cutoff,
+    abs(log2FC) > logfc_cutoff
+  ) %>%
+  arrange(desc(abs(log2FC))) %>%
+  distinct(Gene, .keep_all = TRUE) %>%
+  slice_head(n = 20)
+
+# Create volcano plot
+volcano_plot <- ggplot(
+  microglia_df,
+  aes(x = log2FC, y = negLog10P)
+) +
+
+  geom_point(
+    aes(color = Regulation),
+    alpha = 0.65,
+    size = 1.5
+  ) +
+
+  # Raw p-value cutoff
+  geom_hline(
+    yintercept = -log10(p_cutoff),
+    linetype = "dashed",
+    color = "black",
+    linewidth = 0.5
+  ) +
+
+  # Log2 fold change cutoffs
+  geom_vline(
+    xintercept = c(-logfc_cutoff, logfc_cutoff),
+    linetype = "dashed",
+    color = "black",
+    linewidth = 0.5
+  ) +
+  
+  # Label top 20 genes
+geom_label_repel(
+  data = top_genes,
+  aes(label = Gene),
+  size = 3.5,
+  fontface = "bold",
+  color = "black",
+
+  # Label background
+  fill = scales::alpha("white", 0.8),
+  label.size = 0,
+  label.padding = unit(0.15, "lines"),
+  label.r = unit(0.1, "lines"),
+
+  # Label positioning
+  force = 5,
+  force_pull = 0.5,
+  box.padding = 0.8,
+  point.padding = 0.4,
+  max.iter = 20000,
+  max.time = 5,
+  max.overlaps = Inf,
+  segment.color = "gray50",
+  min.segment.length = 0,
+  seed = 42
+) +
+
+  scale_color_manual(
+    values = c(
+      "Downregulated" = "#3B75AF",
+      "Not Significant" = "gray75",
+      "Upregulated" = "#D95F5F"
+    )
+  ) +
+
+  labs(
+    title = "Microglia Differential Gene Expression",
+    subtitle = "p < 0.05 | |log2FC| > 0.25",
+    x = "Log2 Fold Change",
+    y = expression(-log[10]("p-value")),
+    color = "Gene Expression in AUD"
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(volcano_plot)
+
+# Save PNG
+ggsave(
+  file.path(output_dir, "Microglia_Volcano.png"),
+  plot = volcano_plot,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# Save PDF
+ggsave(
+  file.path(output_dir, "Microglia_Volcano.pdf"),
+  plot = volcano_plot,
+  width = 8,
+  height = 6
+)
+
+# Print labeled genes
+top_genes %>%
+  select(Gene, log2FC, pvalue) %>%
+  print(n = 20)
+
+
+## Initialize EnrichR----------------------------------------------------------
+available_databases <- enrichR::listEnrichrDbs()
+
+if (!go_database %in% available_databases$libraryName) {
+  stop(
+    "Requested EnrichR database is not available: ",
+    go_database,
+    "\nCheck available_databases$libraryName"
+  )
+}
+
+
+## Run enrichment analysis ----------------------------------------------------
+run_ora <- function(genes, direction) {
+
+  if (length(genes) == 0) {
+    message("No genes available for ", direction)
+    return(NULL)
+  }
+
+  cat("\nRunning EnrichR for:", direction, "\n")
+
+  results <- enrichR::enrichr(
+    genes,
+    databases = go_database
+  )
+
+  ora_df <- results[[go_database]]
+
+  if (is.null(ora_df) || nrow(ora_df) == 0) {
+    message("No enrichment results for ", direction)
+    return(NULL)
+  }
+
+  ora_df <- ora_df %>%
+    mutate(
+      Direction = direction,
+      negLog10P = -log10(
+        pmax(P.value, .Machine$double.xmin)
+      )
+    )
+
+  return(ora_df)
+}
+
+ora_up <- run_ora(up_genes, "Upregulated")
+ora_down <- run_ora(down_genes, "Downregulated")
+
+
+## Export EnrichR reulsts ----------------------------------------------------
+ora_export <- list()
+
+if (!is.null(ora_up)) {
+  ora_export$Upregulated_GO_BP <- ora_up
+}
+
+if (!is.null(ora_down)) {
+  ora_export$Downregulated_GO_BP <- ora_down
+}
+
+if (length(ora_export) > 0) {
+  write_xlsx(
+    ora_export,
+    file.path(output_dir, "Microglia_GO_BP_ORA.xlsx")
+  )
+}
+
+
+## Create ORA plots -----------------------------------------------------------
+top_n <- 8
+
+# Wrap long labels into more balanced lines
+wrap_balanced <- function(x, max_width = 42) {
+
+  vapply(x, function(label) {
+
+    if (nchar(label) <= max_width) {
+      return(label)
+    }
+
+    words <- strsplit(label, " ")[[1]]
+
+    if (length(words) < 2) {
+      return(label)
+    }
+
+    # Test every possible break between words
+    breaks <- seq_len(length(words) - 1)
+
+    candidates <- lapply(breaks, function(i) {
+      c(
+        paste(words[1:i], collapse = " "),
+        paste(words[(i + 1):length(words)], collapse = " ")
+      )
+    })
+
+    # Prefer balanced lines that fit max_width
+    scores <- vapply(candidates, function(lines) {
+      widths <- nchar(lines)
+
+      abs(diff(widths)) +
+        10 * sum(pmax(widths - max_width, 0))
+    }, numeric(1))
+
+    best <- candidates[[which.min(scores)]]
+
+    paste(best, collapse = "\n")
+
+  }, character(1), USE.NAMES = FALSE)
+}
+
+
+plot_ora <- function(ora_df, direction, plot_color) {
+
+  if (is.null(ora_df)) {
+    return(NULL)
+  }
+
+  plot_df <- ora_df %>%
+    filter(P.value < 0.05) %>%
+    arrange(P.value) %>%
+    slice_head(n = top_n) %>%
+    mutate(
+      Term = stringr::str_remove(
+        Term,
+        " \\(GO:[0-9]+\\)$"
+      ),
+
+      # Balanced wrapping
+      Term = wrap_balanced(
+        Term,
+        max_width = 42
+      ),
+
+      Term = forcats::fct_reorder(
+        Term,
+        negLog10P
+      )
+    )
+
+  if (nrow(plot_df) == 0) {
+    message("No significant GO terms for ", direction)
+    return(NULL)
+  }
+
+  p <- ggplot(
+    plot_df,
+    aes(x = negLog10P, y = Term)
+  ) +
+
+    geom_col(
+      fill = plot_color,
+      width = 0.75
+    ) +
+
+    scale_x_continuous(
+      expand = expansion(mult = c(0, 0.05))
+    ) +
+
+    labs(
+      title = paste("Microglia:", direction),
+      subtitle = "GO Biological Process 2026",
+      x = expression(-log[10]("Raw p-value")),
+      y = NULL
+    ) +
+
+    theme_classic(base_size = 13) +
+
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 15,
+        hjust = 0.5
+      ),
+
+      plot.title.position = "plot",
+
+      plot.subtitle = element_text(
+        size = 11,
+        hjust = 0.5
+      ),
+
+      axis.text.y = element_text(
+        size = 10,
+        lineheight = 0.95,
+        hjust = 1,
+        margin = margin(r = 8)
+      ),
+
+      axis.text.x = element_text(size = 11),
+
+      plot.margin = margin(
+        t = 10,
+        r = 15,
+        b = 10,
+        l = 15
+      )
+    )
+
+  return(p)
+}
+
+
+ora_plot_up <- plot_ora(
+  ora_up,
+  "Upregulated",
+  "#D95F5F"
+)
+
+ora_plot_down <- plot_ora(
+  ora_down,
+  "Downregulated",
+  "#3B75AF"
+)
+
+
+
+## Save plotes ---------------------------------------------------------------
+save_ora_plot <- function(plot, filename) {
+
+  if (is.null(plot)) {
+    return(invisible(NULL))
+  }
+
+  plot_grob <- ggplotGrob(plot)
+
+  # Identify bar graph panel
+  panel_index <- which(
+    plot_grob$layout$name == "panel"
+  )
+
+  panel_column <- plot_grob$layout$l[panel_index]
+
+  # Set bar panel width
+  plot_grob$widths[panel_column] <- unit(2.25, "in")
+
+  # Save PNG
+  png(
+    filename = file.path(
+      output_dir,
+      paste0(filename, ".png")
+    ),
+    width = 7,
+    height = 5.5,
+    units = "in",
+    res = 300
+  )
+
+  grid.newpage()
+  grid.draw(plot_grob)
+  dev.off()
+
+  # Save PDF
+  pdf(
+    file = file.path(
+      output_dir,
+      paste0(filename, ".pdf")
+    ),
+    width = 7,
+    height = 5.5
+  )
+
+  grid.newpage()
+  grid.draw(plot_grob)
+  dev.off()
+}
+
+save_ora_plot(
+  ora_plot_up,
+  "Microglia_ORA_Upregulated"
+)
+
+save_ora_plot(
+  ora_plot_down,
+  "Microglia_ORA_Downregulated"
+)
+
+
+```
+
+
+```{r}
+
+## VISUALIZE DIFFERENTIAL EXPRESSION for ASTROCYTES
+
+
+input_file <- file.path(
+  "/Volumes/PortableSSD/BIOF556 Final Project/variance_partition/dreamlet_Disease_Sex_percentRibo",
+  "ALL_CELLTYPES_Disease_adjusted_for_Sex_percent_ribo_dreamlet.xlsx"
+)
+
+output_dir <- "/Volumes/PortableSSD/BIOF556 Final Project/Astrocyte_DEG_Analysis"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+
+#specify column names from spreadsheet
+gene_col <- "ID"
+celltype_col <- "assay"
+logfc_col <- "logFC"
+pvalue_col <- "P.Value"
+
+
+astrocyte_label <- "Astrocytes"
+
+# Differential expression thresholds
+p_cutoff <- 0.05
+logfc_cutoff <- 0.25
+
+# EnrichR settings
+go_database <- "GO_Biological_Process_2026"
+top_n <- 15
+
+# Read Dreamlet results--------------------------------------------------------
+dreamlet_df <- read_excel(input_file)
+
+cat("Spreadsheet columns:\n")
+print(colnames(dreamlet_df))
+
+required_cols <- c(
+  gene_col,
+  celltype_col,
+  logfc_col,
+  pvalue_col
+)
+
+missing_cols <- setdiff(
+  required_cols,
+  colnames(dreamlet_df)
+)
+
+if (length(missing_cols) > 0) {
+  stop(
+    "Missing columns: ",
+    paste(missing_cols, collapse = ", ")
+  )
+}
+
+# Filter microglia and standardize column names
+astrocyte_df <- dreamlet_df %>%
+  filter(.data[[celltype_col]] == astrocyte_label) %>%
+  transmute(
+    Gene = as.character(.data[[gene_col]]),
+    log2FC = as.numeric(.data[[logfc_col]]),
+    pvalue = as.numeric(.data[[pvalue_col]])
+  ) %>%
+  filter(
+    !is.na(Gene),
+    Gene != "",
+    !is.na(log2FC),
+    !is.na(pvalue),
+    pvalue >= 0,
+    pvalue <= 1
+  )
+
+if (nrow(astrocyte_df) == 0) {
+  stop("No astrocyte results found. Check celltype label.")
+}
+
+## Determine DEGs--------------------------------------------------------------
+astrocyte_df <- astrocyte_df %>%
+  mutate(
+    Regulation = case_when(
+      pvalue < p_cutoff &
+        log2FC > logfc_cutoff ~ "Upregulated",
+
+      pvalue < p_cutoff &
+        log2FC < -logfc_cutoff ~ "Downregulated",
+
+      TRUE ~ "Not Significant"
+    ),
+
+    negLog10P = -log10(pmax(pvalue, .Machine$double.xmin))
+  )
+
+# Count genes
+print(table(astrocyte_df$Regulation))
+
+# Extract DEG lists
+up_genes <- astrocyte_df %>%
+  filter(Regulation == "Upregulated") %>%
+  pull(Gene) %>%
+  unique()
+
+down_genes <- astrocyte_df %>%
+  filter(Regulation == "Downregulated") %>%
+  pull(Gene) %>%
+  unique()
+
+cat("\nUpregulated genes:", length(up_genes))
+cat("\nDownregulated genes:", length(down_genes), "\n")
+
+# Export DEG results
+write_xlsx(
+  list(
+    All_Astrocytes = astrocyte_df,
+    Upregulated = astrocyte_df %>%
+      filter(Regulation == "Upregulated"),
+    Downregulated = astrocyte_df %>%
+      filter(Regulation == "Downregulated")
+  ),
+  file.path(output_dir, "Astrocyte_DEG_Results.xlsx")
+)
+
+
+## Make volcano plot ----------------------------------------------------------
+astrocyte_df$Regulation <- factor(
+  astrocyte_df$Regulation,
+  levels = c(
+    "Downregulated",
+    "Not Significant",
+    "Upregulated"
+  )
+)
+
+# Select top 20 significant genes by absolute log2FC
+top_genes <- astrocyte_df %>%
+  filter(
+    pvalue < p_cutoff,
+    abs(log2FC) > logfc_cutoff
+  ) %>%
+  arrange(desc(abs(log2FC))) %>%
+  distinct(Gene, .keep_all = TRUE) %>%
+  slice_head(n = 20)
+
+# Create volcano plot
+volcano_plot <- ggplot(
+  astrocyte_df,
+  aes(x = log2FC, y = negLog10P)
+) +
+
+  geom_point(
+    aes(color = Regulation),
+    alpha = 0.65,
+    size = 1.5
+  ) +
+
+  # Raw p-value cutoff
+  geom_hline(
+    yintercept = -log10(p_cutoff),
+    linetype = "dashed",
+    color = "black",
+    linewidth = 0.5
+  ) +
+
+  # Log2 fold change cutoffs
+  geom_vline(
+    xintercept = c(-logfc_cutoff, logfc_cutoff),
+    linetype = "dashed",
+    color = "black",
+    linewidth = 0.5
+  ) +
+  
+  # Label top 20 genes
+geom_label_repel(
+  data = top_genes,
+  aes(label = Gene),
+  size = 3.5,
+  fontface = "bold",
+  color = "black",
+
+  # Label background
+  fill = scales::alpha("white", 0.8),
+  label.size = 0,
+  label.padding = unit(0.15, "lines"),
+  label.r = unit(0.1, "lines"),
+
+  # Label positioning
+  force = 5,
+  force_pull = 0.5,
+  box.padding = 0.8,
+  point.padding = 0.4,
+  max.iter = 20000,
+  max.time = 5,
+  max.overlaps = Inf,
+  segment.color = "gray50",
+  min.segment.length = 0,
+  seed = 42
+) +
+
+  scale_color_manual(
+    values = c(
+      "Downregulated" = "#3B75AF",
+      "Not Significant" = "gray75",
+      "Upregulated" = "#D95F5F"
+    )
+  ) +
+
+  labs(
+    title = "Astrocyte Differential Gene Expression",
+    subtitle = "p < 0.05 | |log2FC| > 0.25",
+    x = "Log2 Fold Change",
+    y = expression(-log[10]("p-value")),
+    color = "Gene Expression in AUD"
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+print(volcano_plot)
+
+# Save PNG
+ggsave(
+  file.path(output_dir, "Astrocyte_Volcano.png"),
+  plot = volcano_plot,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# Save PDF
+ggsave(
+  file.path(output_dir, "Astrocyte_Volcano.pdf"),
+  plot = volcano_plot,
+  width = 8,
+  height = 6
+)
+
+# Print labeled genes
+top_genes %>%
+  select(Gene, log2FC, pvalue) %>%
+  print(n = 20)
+
+
+## Initialize EnrichR----------------------------------------------------------
+available_databases <- enrichR::listEnrichrDbs()
+
+if (!go_database %in% available_databases$libraryName) {
+  stop(
+    "Requested EnrichR database is not available: ",
+    go_database,
+    "\nCheck available_databases$libraryName"
+  )
+}
+
+
+## Run enrichment analysis ----------------------------------------------------
+run_ora <- function(genes, direction) {
+
+  if (length(genes) == 0) {
+    message("No genes available for ", direction)
+    return(NULL)
+  }
+
+  cat("\nRunning EnrichR for:", direction, "\n")
+
+  results <- enrichR::enrichr(
+    genes,
+    databases = go_database
+  )
+
+  ora_df <- results[[go_database]]
+
+  if (is.null(ora_df) || nrow(ora_df) == 0) {
+    message("No enrichment results for ", direction)
+    return(NULL)
+  }
+
+  ora_df <- ora_df %>%
+    mutate(
+      Direction = direction,
+      negLog10P = -log10(
+        pmax(P.value, .Machine$double.xmin)
+      )
+    )
+
+  return(ora_df)
+}
+
+ora_up <- run_ora(up_genes, "Upregulated")
+ora_down <- run_ora(down_genes, "Downregulated")
+
+
+## Export EnrichR reulsts ----------------------------------------------------
+ora_export <- list()
+
+if (!is.null(ora_up)) {
+  ora_export$Upregulated_GO_BP <- ora_up
+}
+
+if (!is.null(ora_down)) {
+  ora_export$Downregulated_GO_BP <- ora_down
+}
+
+if (length(ora_export) > 0) {
+  write_xlsx(
+    ora_export,
+    file.path(output_dir, "Astrocyte_GO_BP_ORA.xlsx")
+  )
+}
+
+
+## Create ORA plots -----------------------------------------------------------
+top_n <- 8
+
+# Wrap long labels into more balanced lines
+wrap_balanced <- function(x, max_width = 42) {
+
+  vapply(x, function(label) {
+
+    if (nchar(label) <= max_width) {
+      return(label)
+    }
+
+    words <- strsplit(label, " ")[[1]]
+
+    if (length(words) < 2) {
+      return(label)
+    }
+
+    # Test every possible break between words
+    breaks <- seq_len(length(words) - 1)
+
+    candidates <- lapply(breaks, function(i) {
+      c(
+        paste(words[1:i], collapse = " "),
+        paste(words[(i + 1):length(words)], collapse = " ")
+      )
+    })
+
+    # Prefer balanced lines that fit max_width
+    scores <- vapply(candidates, function(lines) {
+      widths <- nchar(lines)
+
+      abs(diff(widths)) +
+        10 * sum(pmax(widths - max_width, 0))
+    }, numeric(1))
+
+    best <- candidates[[which.min(scores)]]
+
+    paste(best, collapse = "\n")
+
+  }, character(1), USE.NAMES = FALSE)
+}
+
+
+plot_ora <- function(ora_df, direction, plot_color) {
+
+  if (is.null(ora_df)) {
+    return(NULL)
+  }
+
+  plot_df <- ora_df %>%
+    filter(P.value < 0.05) %>%
+    arrange(P.value) %>%
+    slice_head(n = top_n) %>%
+    mutate(
+      Term = stringr::str_remove(
+        Term,
+        " \\(GO:[0-9]+\\)$"
+      ),
+
+      # Balanced wrapping
+      Term = wrap_balanced(
+        Term,
+        max_width = 42
+      ),
+
+      Term = forcats::fct_reorder(
+        Term,
+        negLog10P
+      )
+    )
+
+  if (nrow(plot_df) == 0) {
+    message("No significant GO terms for ", direction)
+    return(NULL)
+  }
+
+  p <- ggplot(
+    plot_df,
+    aes(x = negLog10P, y = Term)
+  ) +
+
+    geom_col(
+      fill = plot_color,
+      width = 0.75
+    ) +
+
+    scale_x_continuous(
+      expand = expansion(mult = c(0, 0.05))
+    ) +
+
+    labs(
+      title = paste("Astrocytes:", direction),
+      subtitle = "GO Biological Process 2026",
+      x = expression(-log[10]("Raw p-value")),
+      y = NULL
+    ) +
+
+    theme_classic(base_size = 13) +
+
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 15,
+        hjust = 0.5
+      ),
+
+      plot.title.position = "plot",
+
+      plot.subtitle = element_text(
+        size = 11,
+        hjust = 0.5
+      ),
+
+      axis.text.y = element_text(
+        size = 10,
+        lineheight = 0.95,
+        hjust = 1,
+        margin = margin(r = 8)
+      ),
+
+      axis.text.x = element_text(size = 11),
+
+      plot.margin = margin(
+        t = 10,
+        r = 15,
+        b = 10,
+        l = 15
+      )
+    )
+
+  return(p)
+}
+
+
+ora_plot_up <- plot_ora(
+  ora_up,
+  "Upregulated",
+  "#D95F5F"
+)
+
+ora_plot_down <- plot_ora(
+  ora_down,
+  "Downregulated",
+  "#3B75AF"
+)
+
+
+
+## Save plotes ---------------------------------------------------------------
+save_ora_plot <- function(plot, filename) {
+
+  if (is.null(plot)) {
+    return(invisible(NULL))
+  }
+
+  plot_grob <- ggplotGrob(plot)
+
+  # Identify bar graph panel
+  panel_index <- which(
+    plot_grob$layout$name == "panel"
+  )
+
+  panel_column <- plot_grob$layout$l[panel_index]
+
+  # Set bar panel width
+  plot_grob$widths[panel_column] <- unit(2.25, "in")
+
+  # Save PNG
+  png(
+    filename = file.path(
+      output_dir,
+      paste0(filename, ".png")
+    ),
+    width = 7,
+    height = 5.5,
+    units = "in",
+    res = 300
+  )
+
+  grid.newpage()
+  grid.draw(plot_grob)
+  dev.off()
+
+  # Save PDF
+  pdf(
+    file = file.path(
+      output_dir,
+      paste0(filename, ".pdf")
+    ),
+    width = 7,
+    height = 5.5
+  )
+
+  grid.newpage()
+  grid.draw(plot_grob)
+  dev.off()
+}
+
+save_ora_plot(
+  ora_plot_up,
+  "Astrocytes_ORA_Upregulated"
+)
+
+save_ora_plot(
+  ora_plot_down,
+  "Astrocytes_ORA_Downregulated"
+)
+
+
+```
+
